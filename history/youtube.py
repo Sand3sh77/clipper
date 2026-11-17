@@ -1,0 +1,139 @@
+"""Direct YouTube upload (YouTube Data API v3, OAuth 2.0), standard library only.
+
+Files in ~/clipper/youtube (root-only):
+  client_secret.json  OAuth "Web application" client from Google Cloud
+  token.json          refresh token, written by the /history/oauth/callback flow
+  uploads.json        {"<job_id>/<clip_n>": {"video_id", "uploaded"}} so nothing goes up twice
+Uploads are private: unaudited API projects can only upload private videos.
+"""
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+YT_DIR = os.environ.get("YOUTUBE_DIR", "/root/clipper/youtube")
+CLIENT_FILE = os.path.join(YT_DIR, "client_secret.json")
+TOKEN_FILE = os.path.join(YT_DIR, "token.json")
+UPLOADS_FILE = os.path.join(YT_DIR, "uploads.json")
+REDIRECT_URI = os.environ.get("YOUTUBE_REDIRECT_URI", "https://northstar.aigeeks.dev/history/oauth/callback")
+SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+PRIVACY = os.environ.get("YOUTUBE_PRIVACY", "private")
+CATEGORY_GAMING = "20"
+
+_lock = threading.Lock()
+_states = {}          # oauth state -> issued at
+_access = {"token": None, "exp": 0}
+
+
+def _client():
+    with open(CLIENT_FILE) as f:
+        d = json.load(f)
+    return d.get("web") or d.get("installed")
+
+
+def configured():
+    return os.path.exists(CLIENT_FILE)
+
+
+def connected():
+    return os.path.exists(TOKEN_FILE)
+
+
+def _write_private(path, obj):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def auth_url():
+    c = _client()
+    state = secrets.token_urlsafe(24)
+    _states[state] = time.time()
+    q = {"client_id": c["client_id"], "redirect_uri": REDIRECT_URI, "response_type": "code",
+         "scope": SCOPE, "access_type": "offline", "prompt": "consent",
+         "include_granted_scopes": "true", "state": state}
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(q)
+
+
+def _token_request(fields):
+    c = _client()
+    data = urllib.parse.urlencode({"client_id": c["client_id"], "client_secret": c["client_secret"], **fields}).encode()
+    req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Google token endpoint {e.code}: {e.read()[:300].decode(errors='replace')}")
+
+
+def finish_auth(code, state):
+    issued = _states.pop(state or "", None)
+    if not issued or time.time() - issued > 900:
+        raise RuntimeError("Sign-in link expired or was not started here. Press Connect YouTube again.")
+    tok = _token_request({"code": code, "grant_type": "authorization_code", "redirect_uri": REDIRECT_URI})
+    if not tok.get("refresh_token"):
+        raise RuntimeError("Google returned no refresh token. Remove the app at myaccount.google.com/permissions and connect again.")
+    _write_private(TOKEN_FILE, {"refresh_token": tok["refresh_token"], "scope": tok.get("scope"),
+                                "connected": time.strftime("%Y-%m-%d %H:%M:%S")})
+    _access.update(token=tok.get("access_token"), exp=time.time() + int(tok.get("expires_in", 0)) - 60)
+
+
+def _access_token():
+    if _access["token"] and time.time() < _access["exp"]:
+        return _access["token"]
+    with open(TOKEN_FILE) as f:
+        refresh = json.load(f)["refresh_token"]
+    tok = _token_request({"refresh_token": refresh, "grant_type": "refresh_token"})
+    _access.update(token=tok["access_token"], exp=time.time() + int(tok.get("expires_in", 3600)) - 60)
+    return _access["token"]
+
+
+def uploads():
+    try:
+        with open(UPLOADS_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _clean_title(t):
+    t = " ".join(str(t).replace("<", "").replace(">", "").split())
+    return (t[:97] + "...") if len(t) > 100 else (t or "Clip")
+
+
+def upload(key, path, title, description, tags):
+    """Resumable upload of one file. Returns the YouTube video id."""
+    with _lock:
+        done = uploads().get(key)
+        if done:
+            return done["video_id"]
+        meta = {"snippet": {"title": _clean_title(title), "description": description[:4900],
+                            "tags": tags[:15], "categoryId": CATEGORY_GAMING},
+                "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
+        size = os.path.getsize(path)
+        hdr = {"Authorization": f"Bearer {_access_token()}", "Content-Type": "application/json; charset=UTF-8",
+               "X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(size)}
+        req = urllib.request.Request(
+            "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+            data=json.dumps(meta).encode(), headers=hdr, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                session = r.headers["Location"]
+            with open(path, "rb") as f:
+                put = urllib.request.Request(session, data=f, method="PUT", headers={
+                    "Authorization": hdr["Authorization"], "Content-Type": "video/mp4", "Content-Length": str(size)})
+                with urllib.request.urlopen(put, timeout=900) as r:
+                    video = json.load(r)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"YouTube {e.code}: {e.read()[:400].decode(errors='replace')}")
+        rec = uploads()
+        rec[key] = {"video_id": video["id"], "uploaded": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "privacy": PRIVACY}
+        _write_private(UPLOADS_FILE, rec)
+        return video["id"]
