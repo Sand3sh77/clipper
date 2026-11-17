@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Read-only clip history for OpenShorts: lists every job in the output volume.
+
+Self-hosted OpenShorts has no job list; the dashboard only remembers the job
+its own browser started. This page reads the jobs straight from the output
+directory (each job folder holds *_metadata.json + the rendered clips), numbers
+them in creation order and links clips through the dashboard's /videos/ proxy.
+
+Optional: ~/clipper/watcher/jobs.jsonl lines {"job_id","streamer","credit",
+"spike_time","channel_url"} annotate jobs created by the Kick watcher.
+
+Env: HISTORY_HOST (127.0.0.1), HISTORY_PORT (8513), OUTPUT_DIR, WATCHER_JOBS.
+"""
+import glob
+import html
+import json
+import os
+import re
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlencode, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I drops the script dir
+import youtube as yt  # noqa: E402
+
+HOST = os.environ.get("HISTORY_HOST", "127.0.0.1")
+PORT = int(os.environ.get("HISTORY_PORT", "8513"))
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/var/lib/docker/volumes/openshorts_os_output/_data")
+WATCHER_JOBS = os.environ.get("WATCHER_JOBS", "/root/clipper/watcher/jobs.jsonl")
+PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "https://northstar.aigeeks.dev")
+RETENTION_S = int(os.environ.get("JOB_RETENTION_SECONDS", "604800"))
+JOB_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+CLIP_RE = re.compile(r"_clip_(\d+)\.mp4$")
+e = html.escape
+
+
+def watcher_notes():
+    notes = {}
+    try:
+        with open(WATCHER_JOBS) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    if JOB_RE.match(str(d.get("job_id", ""))):
+                        notes[d["job_id"]] = d
+                except (json.JSONDecodeError, KeyError):
+                    continue
+    except FileNotFoundError:
+        pass
+    return notes
+
+
+def load_jobs():
+    jobs = []
+    try:
+        names = os.listdir(OUTPUT_DIR)
+    except FileNotFoundError:
+        return jobs
+    for name in names:
+        path = os.path.join(OUTPUT_DIR, name)
+        if not JOB_RE.match(name) or not os.path.isdir(path):
+            continue
+        files = os.listdir(path)
+        meta = {}
+        metas = [f for f in files if f.endswith("_metadata.json")]
+        if metas:
+            try:
+                with open(os.path.join(path, metas[0])) as f:
+                    meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+        # clip number -> file, preferring the captioned ("subtitled_") render
+        clips = {}
+        for f in files:
+            m = CLIP_RE.search(f)
+            if not m:
+                continue
+            n = int(m.group(1))
+            if n not in clips or f.startswith("subtitled_"):
+                clips[n] = f
+        created = min((os.path.getmtime(os.path.join(path, f)) for f in files), default=os.path.getmtime(path))
+        jobs.append({"id": name, "created": created, "updated": os.path.getmtime(path),
+                     "meta": meta, "clips": clips})
+    jobs.sort(key=lambda j: j["created"])
+    for i, j in enumerate(jobs, 1):
+        j["serial"] = i
+    return jobs
+
+
+def clip_info(j, n, note):
+    """(file path, short metadata, title, description) for clip n of job j."""
+    shorts = j["meta"].get("shorts") or []
+    s = shorts[n - 1] if 0 < n <= len(shorts) and isinstance(shorts[n - 1], dict) else {}
+    title = s.get("video_title_for_youtube_short") or f"Clip {n}"
+    desc = s.get("video_description_for_tiktok") or ""
+    credit = note.get("credit") or note.get("streamer")
+    if credit:
+        desc = f"{desc}\n\nCredit: @{credit}" + (f" {note['channel_url']}" if note.get("channel_url") else "")
+    return os.path.join(OUTPUT_DIR, j["id"], j["clips"][n]), s, title, desc
+
+
+def fmt_t(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def fmt_s(s):
+    try:
+        s = float(s)
+    except (TypeError, ValueError):
+        return "?"
+    return f"{int(s // 60)}:{int(s % 60):02d}"
+
+
+def render(jobs, notes, msg=""):
+    total_clips = sum(len(j["clips"]) for j in jobs)
+    done = yt.uploads()
+    if not yt.configured():
+        ytbar = '<span class="sub">YouTube: no client_secret.json</span>'
+    elif yt.connected():
+        ytbar = '<span class="chip">YouTube connected</span>'
+    else:
+        ytbar = '<a class="btn" href="/history/oauth/start">Connect YouTube</a>'
+    flash = f'<div class="flash">{e(msg)}</div>' if msg else ""
+    out = [f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clip History</title>
+<style>
+:root{{--bg:#f6f6f4;--card:#fff;--fg:#1d1d1b;--muted:#6b6b66;--line:#e2e2dc;--accent:#2f6fde;--chip:#eef1f7}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#141414;--card:#1e1e1e;--fg:#ececea;--muted:#9a9a94;--line:#2e2e2e;--accent:#7aa7ff;--chip:#262a33}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
+header{{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}}
+header h1{{font-size:18px;margin:0}}header .sub{{color:var(--muted);font-size:13px}}header a{{margin-left:auto;color:var(--accent);text-decoration:none;font-size:14px}}
+main{{max-width:1100px;margin:0 auto;padding:16px}}
+.job{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin:0 0 16px}}
+.jh{{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}}.serial{{font-weight:700;font-size:20px;font-variant-numeric:tabular-nums}}
+.meta{{color:var(--muted);font-size:13px}}.chip{{background:var(--chip);border-radius:999px;padding:1px 9px;font-size:12px}}
+.btn{{border:1px solid var(--line);background:transparent;color:var(--accent);border-radius:7px;padding:4px 10px;font:inherit;font-size:13px;cursor:pointer;text-decoration:none}}
+.jh .btn{{margin-left:auto}}
+.clips{{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin-top:12px}}
+.clip video{{width:100%;aspect-ratio:9/16;background:#000;border-radius:8px;display:block}}
+.clip h3{{font-size:14px;margin:8px 0 2px}}.clip p{{margin:4px 0;font-size:13px;color:var(--muted)}}
+.row{{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}}
+.empty{{color:var(--muted);text-align:center;padding:48px 0}}
+.flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;white-space:pre-wrap}}
+form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
+</style></head><body>
+<header><h1>Clip history</h1><span class="sub">{len(jobs)} jobs · {total_clips} clips · kept {RETENTION_S // 86400} days</span>
+{ytbar}<a href="/">Open dashboard →</a></header><main>{flash}"""]
+    if not jobs:
+        out.append('<p class="empty">No jobs yet.</p>')
+    for j in reversed(jobs):
+        meta, note = j["meta"], notes.get(j["id"], {})
+        src = meta.get("source_video") or ""
+        src = src[len(j["id"]) + 1:] if src.startswith(j["id"] + "_") else src
+        status = "done" if j["clips"] and meta else ("processing" if time.time() - j["updated"] < 1800 else "no clips")
+        who = ""
+        if note.get("streamer"):
+            who = f'<span class="chip">@{e(str(note.get("credit") or note["streamer"]))}</span>'
+        spike = f'<span class="meta">spike {e(str(note["spike_time"]))}</span>' if note.get("spike_time") else ""
+        out.append(f"""<section class="job" id="job-{j['serial']}"><div class="jh">
+<span class="serial">#{j['serial']}</span><span class="meta">{fmt_t(j['created'])}</span>{who}{spike}
+<span class="chip">{e(status)}</span><span class="meta">{e(src)}</span>
+<button class="btn" data-job="{j['id']}" onclick="openEditor(this.dataset.job)">Open in editor</button></div>""")
+        if j["clips"]:
+            out.append('<div class="clips">')
+            for n in sorted(j["clips"]):
+                f = j["clips"][n]
+                _, s, title, desc = clip_info(j, n, note)
+                url = f"/videos/{j['id']}/{quote(f)}"
+                score = s.get("predicted_score")
+                key = f"{j['id']}/{n}"
+                if key in done:
+                    vid = e(done[key]["video_id"])
+                    ytbtn = (f'<a class="btn ok" href="https://studio.youtube.com/video/{vid}/edit" target="_blank" '
+                             f'rel="noopener">✓ On YouTube ({e(done[key].get("privacy", "private"))}) — open in Studio</a>')
+                elif yt.connected():
+                    ytbtn = (f'<form method="post" action="/history/upload" onsubmit="this.querySelector(\'button\').disabled=true;'
+                             f'this.querySelector(\'button\').textContent=\'Uploading…\'">'
+                             f'<input type="hidden" name="job" value="{j["id"]}"><input type="hidden" name="n" value="{n}">'
+                             f'<button class="btn">Upload to YouTube</button></form>')
+                else:
+                    ytbtn = ""
+                out.append(f"""<div class="clip"><video src="{url}" controls preload="metadata" playsinline></video>
+<h3>{n}. {e(str(title))}</h3>
+<p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}</p>
+{f'<p>Hook: {e(str(s["viral_hook_text"]))}</p>' if s.get("viral_hook_text") else ''}
+<div class="row"><button class="btn" data-desc="{e(desc)}" onclick="copyDesc(this)">Copy description</button>
+<a class="btn" href="{url}" download>Download</a>{ytbtn}</div></div>""")
+            out.append("</div>")
+        out.append("</section>")
+    out.append("""</main><script>
+function openEditor(id){try{localStorage.setItem('openshorts_session',JSON.stringify({jobId:id,status:'processing',timestamp:Date.now()}));}catch(e){}location.href='/';}
+function copyDesc(b){navigator.clipboard.writeText(b.dataset.desc).then(()=>{const t=b.textContent;b.textContent='Copied';setTimeout(()=>b.textContent=t,1200)});}
+</script></body></html>""")
+    return "".join(out)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def redirect(self, to):
+        self.send_response(303)
+        self.send_header("Location", to)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def back(self, msg):
+        self.redirect("/history?" + urlencode({"msg": msg}))
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path == "/history/oauth/start":
+            if not yt.configured():
+                return self.back("No ~/clipper/youtube/client_secret.json on the server.")
+            return self.redirect(yt.auth_url())
+        if u.path == "/history/oauth/callback":
+            if q.get("error"):
+                return self.back(f"Google sign-in cancelled: {q['error']}")
+            try:
+                yt.finish_auth(q.get("code", ""), q.get("state", ""))
+            except Exception as ex:  # noqa: BLE001 - show the reason on the page
+                return self.back(f"YouTube connect failed: {ex}")
+            return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
+        if u.path.rstrip("/") not in ("/history", ""):
+            self.send_error(404)
+            return
+        body = render(load_jobs(), watcher_notes(), q.get("msg", "")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/history/upload":
+            self.send_error(404)
+            return
+        # The browser re-sends the site password on cross-site form posts, so
+        # only accept posts that come from this site's own page.
+        src = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        if not src.startswith(PUBLIC_ORIGIN):
+            self.send_error(403, "cross-site request refused")
+            return
+        n_len = int(self.headers.get("Content-Length") or 0)
+        form = {k: v[0] for k, v in parse_qs(self.rfile.read(min(n_len, 4096)).decode()).items()}
+        job_id, n = form.get("job", ""), form.get("n", "")
+        if not JOB_RE.match(job_id) or not n.isdigit():
+            return self.back("Bad upload request.")
+        j = next((x for x in load_jobs() if x["id"] == job_id), None)
+        if not j or int(n) not in j["clips"]:
+            return self.back("That clip no longer exists.")
+        note = watcher_notes().get(job_id, {})
+        path, _, title, desc = clip_info(j, int(n), note)
+        tags = ["Shorts", "GTA6", "GTA"] + ([str(note["credit"])] if note.get("credit") else [])
+        try:
+            vid = yt.upload(f"{job_id}/{n}", path, title, desc + "\n\n#Shorts", tags)
+        except Exception as ex:  # noqa: BLE001 - show the reason on the page
+            return self.back(f"Upload failed for #{j['serial']} clip {n}: {ex}")
+        msg = f"Uploaded #{j['serial']} clip {n} as private: https://youtu.be/{vid}"
+        self.redirect("/history?" + urlencode({"msg": msg}) + f"#job-{j['serial']}")
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

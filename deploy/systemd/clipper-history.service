@@ -1,0 +1,14 @@
+[Unit]
+Description=Clip history page for OpenShorts (read-only)
+After=docker.service
+
+[Service]
+Environment=JOB_RETENTION_SECONDS=604800
+ExecStart=/usr/bin/python3 -I /root/clipper/history/history.py
+Restart=always
+RestartSec=5
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

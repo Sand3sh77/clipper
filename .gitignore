@@ -1,0 +1,15 @@
+# secrets and per-host state (never commit)
+.env
+*.env
+!*.env.example
+dashboard-credentials.txt
+youtube/
+# runtime data
+watcher/.venv/
+watcher/buffer/
+watcher/cuts/
+watcher/jobs.jsonl
+testdata/
+*.log
+*.bak
+__pycache__/
