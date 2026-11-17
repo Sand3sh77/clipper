@@ -1,0 +1,44 @@
+# Kick live clipper. Only add streamers who run a clipping program.
+streamers:
+  - slug: cr7horaa          # kick.com/<slug>
+    credit: cr7horaa        # the @handle put in the clip description
+    enabled: true           # TEST channel (not GTA, clipping program not checked)
+
+paths:
+  buffer_dir: /root/clipper/watcher/buffer   # rolling 2-min chunks, per streamer
+  cuts_dir: /root/clipper/watcher/cuts       # 3-min cuts awaiting upload (deleted after)
+  jobs_log: /root/clipper/watcher/jobs.jsonl # read by the /history page
+
+record:
+  quality: 720p60,720p,best
+  chunk_seconds: 120
+  keep_minutes: 30
+  live_poll_seconds: 60
+
+spike:
+  window_seconds: 5          # messages in the last N seconds...
+  baseline_minutes: 10       # ...vs the average 5-sec count over this rolling span
+  multiplier: 2.0            # fire at >= 2x baseline
+  min_messages: 6            # and at least this many messages in the window
+  cooldown_seconds: 60
+  warmup_seconds: 120        # need this much chat history before firing
+  # Audio (secondary): loudness this many dB above its rolling baseline...
+  audio_db_over_baseline: 8
+  # ...lets chat fire at this lower multiplier instead of 2x
+  audio_assisted_multiplier: 1.5
+
+cut:
+  before_seconds: 150        # reactions trail the moment, so most of the cut is before
+  after_seconds: 30
+  max_queued_jobs: 3         # skip spikes while OpenShorts already has this many pending
+
+openshorts:
+  api: http://127.0.0.1:8510
+  target_clips: 2
+  clip_min_seconds: 15
+  clip_max_seconds: 60
+  output_format: vertical
+
+disk:
+  pause_below_gb: 15
+  resume_above_gb: 16

@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Kick live watcher: rolling 720p buffer + chat/audio spike detection -> OpenShorts.
+
+Per enabled streamer in config.yaml:
+  * polls the Kick channel API; while live, records with streamlink | ffmpeg
+    into 2-min .ts chunks (deleted after keep_minutes) and writes 1-second
+    audio RMS loudness lines;
+  * reads chat over Kick's Centrifugo websocket and fires a spike when the
+    messages in the last 5 s reach 2x the rolling baseline (60 s cooldown),
+    or 1.5x when audio loudness also jumps (secondary signal);
+  * on a spike, cuts ~3 min around it from the buffer and submits it to the
+    OpenShorts API (upload + process). Nothing is ever posted: clips wait
+    for manual review on the /history page.
+Recording and cuts pause while free disk is below disk.pause_below_gb.
+"""
+import asyncio
+import collections
+import datetime as dt
+import json
+import logging
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import websockets
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
+VENV_BIN = os.path.join(HERE, ".venv", "bin")
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+KICK_HEADERS = {"User-Agent": UA, "Accept": "application/json", "Origin": "https://kick.com",
+                "Content-Type": "application/json"}
+TERMINAL = {"completed", "failed", "error", "cancelled", "canceled", "not_found"}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+log = logging.getLogger("watcher")
+
+disk_paused = False
+pending_jobs = set()          # OpenShorts job ids we submitted that are not finished
+cut_queue: asyncio.Queue = None
+
+
+# ---------------------------------------------------------------- helpers
+def kick_get(path):
+    """GET kick.com/api/... via curl (Kick's edge is picky about client fingerprints)."""
+    out = subprocess.run(["curl", "-s", "-m", "15", "-A", UA, "-H", "Accept: application/json",
+                          f"https://kick.com/api{path}"], capture_output=True, text=True)
+    return json.loads(out.stdout) if out.stdout.strip().startswith("{") else None
+
+
+def kick_web_post(path, body):
+    req = urllib.request.Request("https://web.kick.com/api" + path, data=json.dumps(body).encode(),
+                                 headers=KICK_HEADERS, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def os_api(method, path, body=None, data=None, headers=None, timeout=60):
+    url = CFG["openshorts"]["api"] + path
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, {"detail": e.read()[:300].decode(errors="replace")}
+
+
+def free_gb():
+    return shutil.disk_usage(CFG["paths"]["buffer_dir"]).free / 1e9
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+# ---------------------------------------------------------------- per streamer
+class Streamer:
+    def __init__(self, cfg):
+        self.slug = cfg["slug"]
+        self.credit = cfg.get("credit") or self.slug
+        self.url = f"https://kick.com/{self.slug}"
+        self.buf = os.path.join(CFG["paths"]["buffer_dir"], self.slug)
+        os.makedirs(self.buf, exist_ok=True)
+        self.loud_file = os.path.join(self.buf, "loudness.log")
+        self.live = False
+        self.channel_id = self.chatroom_id = None
+        self.rec_proc = None
+        sp = CFG["spike"]
+        self.msgs = collections.deque()                 # chat receipt times
+        self.samples = collections.deque()              # (t, count in window) once per second
+        self.loud = collections.deque()                 # (t, rms dB)
+        self.chat_since = None
+        self.last_fire = 0.0
+        self.win = sp["window_seconds"]
+
+    # ---- live status + recorder
+    async def live_loop(self):
+        while True:
+            try:
+                info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.slug}")
+                live = bool(info and info.get("livestream"))
+                if info:
+                    self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
+                if live != self.live:
+                    log.info("[%s] %s", self.slug, "LIVE: " + str((info.get("livestream") or {}).get("session_title")) if live else "offline")
+                self.live = live
+                want_rec = live and not disk_paused
+                running = self.rec_proc and self.rec_proc.returncode is None
+                if want_rec and not running:
+                    await self.start_recorder()
+                elif not want_rec and running:
+                    self.stop_recorder("offline" if not live else "disk low")
+            except Exception as e:  # noqa: BLE001 - keep polling whatever happens
+                log.warning("[%s] live check failed: %s", self.slug, e)
+            await asyncio.sleep(CFG["record"]["live_poll_seconds"])
+
+    async def start_recorder(self):
+        r = CFG["record"]
+        seg = os.path.join(self.buf, "%Y%m%d-%H%M%S.ts")
+        cmd = (f"{VENV_BIN}/streamlink --stdout --retry-open 3 --hls-live-edge 3 '{self.url}' '{r['quality']}' "
+               f"| ffmpeg -hide_banner -loglevel error -i pipe:0 "
+               f"-map 0:v:0 -map 0:a:0 -c copy -f segment -segment_time {r['chunk_seconds']} "
+               f"-reset_timestamps 1 -strftime 1 '{seg}' "
+               f"-map 0:a:0 -af asetnsamples=n=48000:p=0,astats=metadata=1:reset=1,"
+               f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file='{self.loud_file}' -f null -")
+        self.rec_proc = await asyncio.create_subprocess_shell(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+            env={**os.environ, "TZ": "UTC"})
+        log.info("[%s] recorder started (pid %s)", self.slug, self.rec_proc.pid)
+        asyncio.create_task(self._watch_recorder(self.rec_proc))
+        asyncio.create_task(self.loudness_reader(self.rec_proc))
+
+    async def _watch_recorder(self, proc):
+        err = await proc.stderr.read()
+        await proc.wait()
+        tail = err.decode(errors="replace").strip().splitlines()[-2:]
+        log.info("[%s] recorder exited %s %s", self.slug, proc.returncode, tail)
+
+    def stop_recorder(self, why):
+        if self.rec_proc and self.rec_proc.returncode is None:
+            try:
+                os.killpg(self.rec_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            log.info("[%s] recorder stopped (%s)", self.slug, why)
+
+    async def loudness_reader(self, proc):
+        # ffmpeg (re)creates the file; follow it while this recorder runs.
+        for _ in range(30):
+            if os.path.exists(self.loud_file):
+                break
+            await asyncio.sleep(1)
+        try:
+            f = open(self.loud_file)
+        except FileNotFoundError:
+            return
+        with f:
+            while proc.returncode is None:
+                line = f.readline()
+                if not line:
+                    await asyncio.sleep(0.5)
+                    continue
+                if "RMS_level=" in line:
+                    v = line.split("=", 1)[1].strip()
+                    db = -90.0 if v in ("-inf", "inf", "nan") else max(float(v), -90.0)
+                    self.loud.append((time.time(), db))
+                    while self.loud and self.loud[0][0] < time.time() - 300:
+                        self.loud.popleft()
+
+    # ---- chat
+    async def chat_loop(self):
+        while True:
+            if not (self.live and self.channel_id and self.chatroom_id):
+                self.chat_since = None
+                await asyncio.sleep(5)
+                continue
+            try:
+                await self._chat_session()
+            except Exception as e:  # noqa: BLE001 - reconnect on any failure (token expiry included)
+                log.info("[%s] chat reconnect: %s", self.slug, str(e)[:120])
+            await asyncio.sleep(3)
+
+    async def _chat_session(self):
+        cid = str(uuid.uuid4())
+        conn = await asyncio.to_thread(kick_web_post, f"/v1/realtime/channels/{self.channel_id}/chat/connection", {
+            "client": {"id": cid, "type": "web"},
+            "capabilities": {"accepted_providers": [{"provider": "pusher"}, {"provider": "centrifugo"}]}})
+        c = next(x for x in conn["data"]["connections"] if x["provider"] == "centrifugo")
+        token = (await asyncio.to_thread(kick_web_post, "/v1/realtime/auth/connection", {"client_id": cid}))["data"]["token"]
+        async with websockets.connect(c["credentials"]["url"], open_timeout=15, max_size=2**22,
+                                      additional_headers={"Origin": "https://kick.com", "User-Agent": UA}) as ws:
+            await ws.send(json.dumps({"id": 1, "connect": {"token": token, "name": "js"}}))
+            await ws.send(json.dumps({"id": 2, "subscribe": {"channel": f"chatrooms.{self.chatroom_id}.v2"}}))
+            if self.chat_since is None:
+                self.chat_since = time.time()
+            log.info("[%s] chat connected (chatroom %s)", self.slug, self.chatroom_id)
+            async for raw in ws:
+                for line in str(raw).splitlines():
+                    if not line.strip():
+                        continue
+                    m = json.loads(line)
+                    if m == {}:
+                        await ws.send("{}")             # centrifugo ping -> pong
+                        continue
+                    if m.get("error") or m.get("disconnect"):
+                        raise RuntimeError(json.dumps(m)[:200])
+                    pub = (m.get("push") or {}).get("pub")
+                    if not pub:
+                        continue
+                    d = pub.get("data")
+                    if isinstance(d, str):
+                        d = json.loads(d)
+                    if isinstance(d, dict) and d.get("event") == "App\\Events\\ChatMessageEvent":
+                        self.msgs.append(time.time())
+                if not self.live:
+                    return
+
+    # ---- detection, once per second
+    async def detect_loop(self):
+        sp = CFG["spike"]
+        while True:
+            await asyncio.sleep(1)
+            now = time.time()
+            while self.msgs and self.msgs[0] < now - self.win:
+                self.msgs.popleft()
+            count = len(self.msgs)
+            self.samples.append((now, count))
+            while self.samples and self.samples[0][0] < now - sp["baseline_minutes"] * 60:
+                self.samples.popleft()
+            if not self.chat_since or now - self.chat_since < sp["warmup_seconds"] or not self.live:
+                continue
+            older = [c for t, c in self.samples if t < now - self.win]
+            if len(older) < 30:
+                continue
+            base = max(statistics.fmean(older), 0.5)
+            audio_up, a_now, a_base = self.audio_spike(now)
+            need = max(sp["min_messages"], sp["multiplier"] * base)
+            need_audio = max(sp["min_messages"], sp["audio_assisted_multiplier"] * base)
+            fired = count >= need or (audio_up and count >= need_audio)
+            if fired and now - self.last_fire >= sp["cooldown_seconds"]:
+                self.last_fire = now
+                sig = {"chat_5s": count, "baseline_5s": round(base, 2), "ratio": round(count / base, 2),
+                       "audio_db": a_now, "audio_baseline_db": a_base, "audio_spike": audio_up}
+                log.info("[%s] SPIKE %s", self.slug, sig)
+                self.on_spike(now, sig)
+
+    def audio_spike(self, now):
+        recent = [d for t, d in self.loud if t >= now - 3]
+        older = [d for t, d in self.loud if t < now - 3]
+        if len(recent) < 2 or len(older) < 30:
+            return False, None, None
+        a_now, a_base = statistics.fmean(recent), statistics.median(older)
+        return a_now - a_base >= CFG["spike"]["audio_db_over_baseline"], round(a_now, 1), round(a_base, 1)
+
+    def on_spike(self, t, sig):
+        if disk_paused:
+            log.warning("[%s] spike skipped: disk below %s GB", self.slug, CFG["disk"]["pause_below_gb"])
+            return
+        if len(pending_jobs) + cut_queue.qsize() >= CFG["cut"]["max_queued_jobs"]:
+            log.warning("[%s] spike skipped: %d jobs already queued", self.slug, len(pending_jobs) + cut_queue.qsize())
+            return
+        asyncio.create_task(self._schedule_cut(t, sig))
+
+    async def _schedule_cut(self, t, sig):
+        await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
+        await cut_queue.put((self, t, sig))
+
+    # ---- buffer cleanup
+    async def cleanup_loop(self):
+        keep = CFG["record"]["keep_minutes"] * 60
+        while True:
+            for name in os.listdir(self.buf):
+                p = os.path.join(self.buf, name)
+                if name.endswith(".ts") and time.time() - os.path.getmtime(p) > keep:
+                    os.remove(p)
+            await asyncio.sleep(60)
+
+    def segments(self):
+        segs = []
+        for name in sorted(os.listdir(self.buf)):
+            if name.endswith(".ts"):
+                try:
+                    start = dt.datetime.strptime(name[:-3], "%Y%m%d-%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp()
+                except ValueError:
+                    continue
+                segs.append((start, os.path.join(self.buf, name)))
+        return segs
+
+
+# ---------------------------------------------------------------- cutting + submitting
+def make_cut(st: Streamer, t):
+    c = CFG["cut"]
+    ws_, we = t - c["before_seconds"], t + c["after_seconds"]
+    segs = st.segments()
+    chosen = []
+    for i, (start, path) in enumerate(segs):
+        end = segs[i + 1][0] if i + 1 < len(segs) else time.time()
+        if end > ws_ and start < we:
+            chosen.append((start, path))
+    if not chosen:
+        raise RuntimeError("no buffered video covers the spike")
+    os.makedirs(CFG["paths"]["cuts_dir"], exist_ok=True)
+    stamp = dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out = os.path.join(CFG["paths"]["cuts_dir"], f"{st.slug}_{stamp}.mp4")
+    lst = out + ".txt"
+    with open(lst, "w") as f:
+        for _, p in chosen:
+            f.write(f"file '{p}'\n")
+    offset = max(0.0, ws_ - chosen[0][0])
+    dur = we - max(ws_, chosen[0][0])
+    try:
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                        "-i", lst, "-ss", f"{offset:.2f}", "-t", f"{dur:.2f}", "-c", "copy",
+                        "-movflags", "+faststart", out], check=True, timeout=300)
+    finally:
+        os.remove(lst)
+    return out, stamp
+
+
+def submit(path):
+    st, body = os_api("POST", "/api/uploads", {"filename": os.path.basename(path)})
+    if st != 200:
+        raise RuntimeError(f"upload slot {st}: {body}")
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        st, put = os_api("PUT", f"/api/uploads/{body['upload_id']}", data=f,
+                         headers={"Content-Length": str(size), "Content-Type": "video/mp4"}, timeout=600)
+    if st != 200:
+        raise RuntimeError(f"upload {st}: {put}")
+    o = CFG["openshorts"]
+    st, job = os_api("POST", "/api/process", {
+        "upload_id": body["upload_id"], "acknowledged": True, "output_format": o["output_format"],
+        "target_clips": o["target_clips"], "clip_min_seconds": o["clip_min_seconds"],
+        "clip_max_seconds": o["clip_max_seconds"]})
+    if st != 200 or not job.get("job_id"):
+        raise RuntimeError(f"process {st}: {job}")
+    return job["job_id"]
+
+
+async def cut_worker():
+    while True:
+        st, t, sig = await cut_queue.get()
+        path = None
+        try:
+            path, stamp = await asyncio.to_thread(make_cut, st, t)
+            job_id = await asyncio.to_thread(submit, path)
+            pending_jobs.add(job_id)
+            rec = {"job_id": job_id, "streamer": st.slug, "credit": st.credit, "channel_url": st.url,
+                   "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                   "signals": sig, "submitted": utc_now().isoformat(timespec="seconds")}
+            with open(CFG["paths"]["jobs_log"], "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            log.info("[%s] submitted job %s (%s)", st.slug, job_id, os.path.basename(path))
+        except Exception as e:  # noqa: BLE001 - one failed cut must not stop the worker
+            log.error("[%s] cut/submit failed: %s", st.slug, e)
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)     # OpenShorts keeps its own copy of the upload
+            cut_queue.task_done()
+
+
+async def jobs_loop():
+    while True:
+        for jid in list(pending_jobs):
+            st, body = await asyncio.to_thread(os_api, "GET", f"/api/status/{jid}")
+            status = "not_found" if st == 404 else str(body.get("status", ""))
+            if status in TERMINAL:
+                pending_jobs.discard(jid)
+                n = len((body.get("result") or {}).get("clips") or [])
+                log.info("job %s %s (%d clips)", jid, status, n)
+        await asyncio.sleep(20)
+
+
+async def disk_loop(streamers):
+    global disk_paused
+    d = CFG["disk"]
+    while True:
+        gb = free_gb()
+        if not disk_paused and gb < d["pause_below_gb"]:
+            disk_paused = True
+            log.warning("free disk %.1f GB < %s GB: pausing recording and cuts", gb, d["pause_below_gb"])
+            for s in streamers:
+                s.stop_recorder("disk low")
+        elif disk_paused and gb > d["resume_above_gb"]:
+            disk_paused = False
+            log.info("free disk %.1f GB: resuming", gb)
+        await asyncio.sleep(30)
+
+
+async def main():
+    global cut_queue
+    cut_queue = asyncio.Queue()
+    os.makedirs(CFG["paths"]["buffer_dir"], exist_ok=True)
+    streamers = [Streamer(s) for s in CFG.get("streamers", []) if s.get("enabled", True)]
+    if not streamers:
+        log.error("no enabled streamers in config.yaml")
+        return
+    log.info("watching: %s", ", ".join(s.slug for s in streamers))
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sg in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sg, stop.set)
+    tasks = [asyncio.create_task(cut_worker()), asyncio.create_task(jobs_loop()),
+             asyncio.create_task(disk_loop(streamers))]
+    for s in streamers:
+        tasks += [asyncio.create_task(s.live_loop()), asyncio.create_task(s.chat_loop()),
+                  asyncio.create_task(s.detect_loop()), asyncio.create_task(s.cleanup_loop())]
+    await stop.wait()
+    for s in streamers:
+        s.stop_recorder("shutdown")
+    for t in tasks:
+        t.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,17 @@
+[Unit]
+Description=Kick live clipper watcher (record buffer, chat/audio spikes -> OpenShorts)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/root/clipper/watcher
+ExecStart=/root/clipper/watcher/.venv/bin/python -I /root/clipper/watcher/watcher.py
+Restart=always
+RestartSec=15
+KillMode=control-group
+TimeoutStopSec=20
+CPUQuota=200%
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target
