@@ -8,8 +8,13 @@ northstar.aigeeks.dev {
     request_body {
         max_size 2GB
     }
-    reverse_proxy 127.0.0.1:8511 {
-        # The dashboard's Vite dev server only accepts known Host headers.
-        header_up Host localhost
+    handle /history* {
+        reverse_proxy 127.0.0.1:8513
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8511 {
+            # The dashboard's Vite dev server only accepts known Host headers.
+            header_up Host localhost
+        }
     }
 }

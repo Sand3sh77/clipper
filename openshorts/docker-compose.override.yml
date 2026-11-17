@@ -13,6 +13,7 @@ services:
     env_file: .env
     environment:
       - MAX_CONCURRENT_JOBS=1
+      - JOB_RETENTION_SECONDS=604800
       - WHISPER_MODEL=small
       - WHISPER_DEVICE=cpu
       - WHISPER_COMPUTE=int8
