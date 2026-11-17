@@ -129,12 +129,15 @@ class Streamer:
     async def start_recorder(self):
         r = CFG["record"]
         seg = os.path.join(self.buf, "%Y%m%d-%H%M%S.ts")
+        if os.path.exists(self.loud_file):
+            os.remove(self.loud_file)       # the reader must not follow the previous run's file
+        self.loud.clear()
         cmd = (f"{VENV_BIN}/streamlink --stdout --retry-open 3 --hls-live-edge 3 '{self.url}' '{r['quality']}' "
                f"| ffmpeg -hide_banner -loglevel error -i pipe:0 "
                f"-map 0:v:0 -map 0:a:0 -c copy -f segment -segment_time {r['chunk_seconds']} "
                f"-reset_timestamps 1 -strftime 1 '{seg}' "
                f"-map 0:a:0 -af asetnsamples=n=48000:p=0,astats=metadata=1:reset=1,"
-               f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file='{self.loud_file}' -f null -")
+               f"ametadata=print:key=lavfi.astats.Overall.RMS_level:direct=1:file='{self.loud_file}' -f null -")
         self.rec_proc = await asyncio.create_subprocess_shell(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
             env={**os.environ, "TZ": "UTC"})
@@ -166,18 +169,30 @@ class Streamer:
             f = open(self.loud_file)
         except FileNotFoundError:
             return
+        partial = ""
         with f:
             while proc.returncode is None:
-                line = f.readline()
-                if not line:
+                chunk = f.readline()
+                if not chunk:
+                    if os.path.getsize(self.loud_file) < f.tell():   # truncated underneath us
+                        f.seek(0)
+                        partial = ""
                     await asyncio.sleep(0.5)
                     continue
-                if "RMS_level=" in line:
-                    v = line.split("=", 1)[1].strip()
+                partial += chunk
+                if not partial.endswith("\n"):        # ffmpeg wrote half a line; wait for the rest
+                    continue
+                line, partial = partial, ""
+                if "RMS_level=" not in line:
+                    continue
+                v = line.split("=", 1)[1].strip()
+                try:
                     db = -90.0 if v in ("-inf", "inf", "nan") else max(float(v), -90.0)
-                    self.loud.append((time.time(), db))
-                    while self.loud and self.loud[0][0] < time.time() - 300:
-                        self.loud.popleft()
+                except ValueError:
+                    continue
+                self.loud.append((time.time(), db))
+                while self.loud and self.loud[0][0] < time.time() - 300:
+                    self.loud.popleft()
 
     # ---- chat
     async def chat_loop(self):
@@ -249,6 +264,9 @@ class Streamer:
             need = max(sp["min_messages"], sp["multiplier"] * base)
             need_audio = max(sp["min_messages"], sp["audio_assisted_multiplier"] * base)
             fired = count >= need or (audio_up and count >= need_audio)
+            if int(now) % 300 == 0:
+                log.info("[%s] status chat_5s=%d baseline_5s=%.2f need=%.1f audio_db=%s audio_base_db=%s audio_samples=%d",
+                         self.slug, count, base, need, a_now, a_base, len(self.loud))
             if fired and now - self.last_fire >= sp["cooldown_seconds"]:
                 self.last_fire = now
                 sig = {"chat_5s": count, "baseline_5s": round(base, 2), "ratio": round(count / base, 2),
@@ -408,6 +426,17 @@ async def main():
         log.error("no enabled streamers in config.yaml")
         return
     log.info("watching: %s", ", ".join(s.slug for s in streamers))
+    # Re-adopt jobs submitted in the last 2 h so the queue limit survives restarts;
+    # jobs_loop drops the ones that already finished.
+    try:
+        cutoff = utc_now() - dt.timedelta(hours=2)
+        with open(CFG["paths"]["jobs_log"]) as f:
+            for line in f:
+                r = json.loads(line)
+                if dt.datetime.fromisoformat(r["submitted"]) > cutoff:
+                    pending_jobs.add(r["job_id"])
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sg in (signal.SIGTERM, signal.SIGINT):
