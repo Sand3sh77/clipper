@@ -20,3 +20,14 @@ services:
     ports: !override
       - "127.0.0.1:3100:3100"
     mem_limit: 2g
+
+# Fixed private network so the host-side Claude bridge can bind to its gateway
+# (10.231.0.1) instead of 0.0.0.0. Only these containers can reach it.
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.name: br-openshorts
+    ipam:
+      config:
+        - subnet: 10.231.0.0/24
+          gateway: 10.231.0.1

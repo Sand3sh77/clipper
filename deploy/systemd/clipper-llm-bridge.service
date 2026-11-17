@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenAI-compatible bridge from OpenShorts to headless Claude Code
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/root/clipper/llm-bridge/bridge.env
+ExecStart=/usr/bin/python3 -I /root/clipper/llm-bridge/bridge.py
+# Binds to the openshorts docker network gateway; retries until that network exists.
+Restart=always
+RestartSec=10
+MemoryMax=1G
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target
