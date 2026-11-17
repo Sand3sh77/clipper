@@ -1,0 +1,22 @@
+# Local override (not in upstream): bind everything to 127.0.0.1 only and cap
+# resources so OpenShorts can't starve the other services on this VPS.
+services:
+  backend:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      - MAX_CONCURRENT_JOBS=1
+      - WHISPER_MODEL=small
+      - WHISPER_DEVICE=cpu
+      - WHISPER_COMPUTE=int8
+      - FFMPEG_THREADS=2
+    cpus: 3
+    mem_limit: 8g
+  frontend:
+    ports: !override
+      - "127.0.0.1:5175:5173"
+    mem_limit: 1g
+  renderer:
+    ports: !override
+      - "127.0.0.1:3100:3100"
+    mem_limit: 2g
