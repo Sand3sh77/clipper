@@ -35,6 +35,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stack  # noqa: E402  (stacked gameplay-over-facecam renders)
 import twitch  # noqa: E402  (Twitch: Helix live status + anonymous read-only chat)
+import cutqueue  # noqa: E402  (the editable queue of cuts waiting for OpenShorts)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
@@ -329,9 +330,9 @@ class Streamer:
         if disk_paused:
             log.warning("[%s] spike skipped: disk below %s GB", self.slug, CFG["disk"]["pause_below_gb"])
             return
-        busy = len(pending_jobs) + cut_queue.qsize() + scheduled_cuts
-        if busy >= CFG["cut"]["max_queued_jobs"]:
-            log.warning("[%s] spike skipped: %d jobs already queued", self.slug, busy)
+        waiting = len(cutqueue.snapshot()["items"]) + cut_queue.qsize() + scheduled_cuts
+        if waiting >= max_waiting():
+            log.warning("[%s] spike skipped: %d cuts already waiting (queue full)", self.slug, waiting)
             return
         self.last_cut_t = t
         asyncio.create_task(self._schedule_cut(t, sig))
@@ -423,7 +424,11 @@ def make_cut(st: Streamer, t):
     return out, stamp
 
 
-def submit(path):
+def max_waiting():
+    return int(CFG["cut"].get("max_waiting", 8))
+
+
+def submit(path, settings=None):
     st, body = os_api("POST", "/api/uploads", {"filename": os.path.basename(path)})
     if st != 200:
         raise RuntimeError(f"upload slot {st}: {body}")
@@ -433,37 +438,95 @@ def submit(path):
                          headers={"Content-Length": str(size), "Content-Type": "video/mp4"}, timeout=600)
     if st != 200:
         raise RuntimeError(f"upload {st}: {put}")
-    o = CFG["openshorts"]
-    st, job = os_api("POST", "/api/process", {
-        "upload_id": body["upload_id"], "acknowledged": True, "output_format": o["output_format"],
-        "target_clips": o["target_clips"], "clip_min_seconds": o["clip_min_seconds"],
-        "clip_max_seconds": o["clip_max_seconds"]})
+    o = {**CFG["openshorts"], **{k: v for k, v in (settings or {}).items() if v is not None}}
+    req = {"upload_id": body["upload_id"], "acknowledged": True, "output_format": o["output_format"],
+           "target_clips": o["target_clips"], "clip_min_seconds": o["clip_min_seconds"],
+           "clip_max_seconds": o["clip_max_seconds"]}
+    for k in ("source_start", "source_end"):          # trim of the cut chosen on the Queue page
+        if o.get(k) is not None:
+            req[k] = o[k]
+    st, job = os_api("POST", "/api/process", req)
     if st != 200 or not job.get("job_id"):
         raise RuntimeError(f"process {st}: {job}")
     return job["job_id"]
 
 
+def enqueue_cut(st, t, sig, top=False):
+    """Cut ~3 min around t from the buffer, grab a thumbnail at the spike and add
+    it to the cut queue. Returns the queue id (None when the queue is full)."""
+    path, stamp = make_cut(st, t)
+    thumb = path[:-4] + ".jpg"
+    for at in (CFG["cut"]["before_seconds"], 1.0):    # the spike, or the start if the cut is short
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{at:.1f}", "-i", path,
+                        "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", thumb], timeout=60)
+        if os.path.exists(thumb) and os.path.getsize(thumb) > 0:
+            break
+    item = {"slug": st.slug, "platform": st.platform, "login": st.login, "credit": st.credit,
+            "channel_url": st.url, "signals": sig,
+            "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "cut": os.path.basename(path), "thumb": os.path.basename(thumb) if os.path.exists(thumb) else None,
+            "spike_offset": CFG["cut"]["before_seconds"]}
+    qid = cutqueue.add(item, top=top, max_waiting=None if top else max_waiting())
+    if not qid:
+        os.remove(path)
+        if os.path.exists(thumb):
+            os.remove(thumb)
+    return qid
+
+
 async def cut_worker():
     while True:
         st, t, sig = await cut_queue.get()
-        path = None
         try:
-            path, stamp = await asyncio.to_thread(make_cut, st, t)
-            job_id = await asyncio.to_thread(submit, path)
+            qid = await asyncio.to_thread(enqueue_cut, st, t, sig)
+            log.info("[%s] cut queued (%s)", st.slug, qid or "queue full, dropped")
+        except Exception as e:  # noqa: BLE001 - one failed cut must not stop the worker
+            log.error("[%s] cut failed: %s", st.slug, e)
+        finally:
+            cut_queue.task_done()
+
+
+def openshorts_busy():
+    """True while one of our jobs is queued or processing inside OpenShorts."""
+    for jid in list(pending_jobs):
+        st, body = os_api("GET", f"/api/status/{jid}")
+        if st == 200 and str(body.get("status")) in ("queued", "processing", "pending", "running"):
+            return True
+    return False
+
+
+async def submit_loop():
+    """Feed OpenShorts the top of the cut queue, one job at a time."""
+    while True:
+        await asyncio.sleep(5)
+        try:
+            if disk_paused or await asyncio.to_thread(openshorts_busy):
+                continue
+            item = cutqueue.pop_next()
+            if not item:
+                continue
+            path = os.path.join(CFG["paths"]["cuts_dir"], item["cut"])
+            try:
+                job_id = await asyncio.to_thread(submit, path, item.get("settings"))
+            except Exception as e:  # noqa: BLE001 - put it back on top and retry later
+                item["errors"] = item.get("errors", 0) + 1
+                log.error("[%s] submit failed (%d): %s", item["slug"], item["errors"], e)
+                if item["errors"] < 3:
+                    cutqueue.add(item, top=True)
+                continue
             pending_jobs.add(job_id)
-            rec = {"job_id": job_id, "streamer": st.slug, "platform": st.platform, "login": st.login,
-                   "credit": st.credit, "channel_url": st.url,
-                   "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                   "signals": sig, "submitted": utc_now().isoformat(timespec="seconds")}
+            rec = {k: item.get(k) for k in ("slug", "platform", "login", "credit", "channel_url",
+                                            "spike_time", "signals")}
+            rec = {"job_id": job_id, "streamer": rec.pop("slug"), **rec,
+                   "settings": item.get("settings"), "submitted": utc_now().isoformat(timespec="seconds")}
             with open(CFG["paths"]["jobs_log"], "a") as f:
                 f.write(json.dumps(rec) + "\n")
-            log.info("[%s] submitted job %s (%s)", st.slug, job_id, os.path.basename(path))
-        except Exception as e:  # noqa: BLE001 - one failed cut must not stop the worker
-            log.error("[%s] cut/submit failed: %s", st.slug, e)
-        finally:
-            if path and os.path.exists(path):
-                os.remove(path)     # OpenShorts keeps its own copy of the upload
-            cut_queue.task_done()
+            for k in ("cut", "thumb"):        # OpenShorts keeps its own copy of the upload
+                if item.get(k) and os.path.exists(os.path.join(CFG["paths"]["cuts_dir"], item[k])):
+                    os.remove(os.path.join(CFG["paths"]["cuts_dir"], item[k]))
+            log.info("[%s] submitted job %s from the queue", item["slug"], job_id)
+        except Exception as e:  # noqa: BLE001
+            log.error("submit loop error: %s", e)
 
 
 _stack_lock = None
@@ -512,6 +575,10 @@ async def jobs_loop():
             if status in TERMINAL:
                 pending_jobs.discard(jid)
                 finished_jobs.add(jid)
+                if cutqueue.take_discard(jid):
+                    await asyncio.to_thread(stack.delete_job, jid)
+                    log.info("job %s discarded as requested", jid)
+                    continue
                 n = len((body.get("result") or {}).get("clips") or [])
                 log.info("job %s %s (%d clips)", jid, status, n)
                 if status == "completed" and n:
@@ -624,7 +691,7 @@ async def main():
         loop.add_signal_handler(sg, stop.set)
     tasks = [asyncio.create_task(cut_worker()), asyncio.create_task(jobs_loop()),
              asyncio.create_task(disk_loop()), asyncio.create_task(manage_loop()),
-             asyncio.create_task(status_loop())]
+             asyncio.create_task(status_loop()), asyncio.create_task(submit_loop())]
     await stop.wait()
     for s in active.values():
         s.stop("shutdown")

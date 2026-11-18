@@ -22,3 +22,6 @@ watcher/stacked.json
 watcher/sfx/
 watcher/music/*
 !watcher/music/README.md
+watcher/queue.json
+watcher/queue.lock
+watcher/cuts/

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual clip: cut the last ~3 min of a streamer's buffer now and send it to OpenShorts.
+"""Manual clip: cut the last ~3 min of a streamer's buffer now and put it at the top of the queue.
 
 Usage: .venv/bin/python -I trigger.py <slug>
 Uses the same cut/submit code and config as the watcher; the job shows up on
@@ -22,15 +22,5 @@ if not cfg:
 st = w.Streamer(cfg)
 # Treat "now minus the after-window" as the moment so the whole cut is already buffered.
 t = time.time() - w.CFG["cut"]["after_seconds"] - 5
-path, _ = w.make_cut(st, t)
-try:
-    job_id = w.submit(path)
-finally:
-    os.remove(path)
-rec = {"job_id": job_id, "streamer": st.slug, "platform": st.platform, "login": st.login,
-       "credit": st.credit, "channel_url": st.url,
-       "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-       "signals": {"manual": True}, "submitted": w.utc_now().isoformat(timespec="seconds")}
-with open(w.CFG["paths"]["jobs_log"], "a") as f:
-    f.write(json.dumps(rec) + "\n")
-print(json.dumps(rec))
+qid = w.enqueue_cut(st, t, {"manual": True}, top=True)   # Clip now jumps the queue
+print(json.dumps({"queued": qid, "streamer": st.slug}))

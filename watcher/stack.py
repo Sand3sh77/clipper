@@ -143,6 +143,33 @@ def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
     return report
 
 
+def delete_job(job_id):
+    """Remove a finished project: its output folder and the uploaded source."""
+    import shutil
+    if not re_job(job_id):
+        raise ValueError("bad job id")
+    shutil.rmtree(os.path.join(OUTPUT_DIR, job_id), ignore_errors=True)
+    for f in glob.glob(os.path.join(UPLOADS_DIR, f"{job_id}_*")):
+        os.remove(f)
+
+
+def delete_clip(job_id, n):
+    """Remove every render of clip n (raw, captioned, stacked, viral)."""
+    if not re_job(job_id):
+        raise ValueError("bad job id")
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    removed = 0
+    for f in glob.glob(os.path.join(job_dir, f"*_clip_{int(n)}.mp4*")):
+        os.remove(f)
+        removed += 1
+    return removed
+
+
+def re_job(job_id):
+    import re
+    return re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", job_id or "")
+
+
 def _viral(job_dir, base, n, short, src, words, entry, force):
     """Viral edit next to the stacked clip (needs the webcam box of that clip)."""
     out = os.path.join(job_dir, f"viral_{base}_clip_{n}.mp4")
