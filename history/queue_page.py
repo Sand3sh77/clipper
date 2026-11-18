@@ -29,12 +29,40 @@ STAGES = [("Transcrib", "transcribing speech"), ("Analyzing", "picking the best 
           ("ready", "finishing"), ("queued", "waiting for OpenShorts")]
 
 
-def _os_status(job_id):
+_status_cache = {}          # job_id -> (fetched_at, status dict or None)
+_FINAL = ("completed", "failed", "error", "cancelled")
+
+
+def _fetch_status(job_id):
     try:
-        with urllib.request.urlopen(f"{OPENSHORTS_API}/api/status/{job_id}", timeout=5) as r:
+        with urllib.request.urlopen(f"{OPENSHORTS_API}/api/status/{job_id}", timeout=2) as r:
             return json.load(r)
-    except Exception:  # noqa: BLE001 - unknown/finished job
+    except Exception:  # noqa: BLE001 - unknown job, or OpenShorts busy: treat as unknown for now
         return None
+
+
+def _os_status(job_id):
+    """OpenShorts job status, cached: finished jobs for good, running ones for 10 s,
+    unknown ones for 60 s. A busy OpenShorts can no longer stall a page."""
+    hit = _status_cache.get(job_id)
+    if hit:
+        at, st = hit
+        if (st and st.get("status") in _FINAL) or time.time() - at < (10 if st else 60):
+            return st
+    st = _fetch_status(job_id)
+    _status_cache[job_id] = (time.time(), st)
+    return st
+
+
+def prefetch(job_ids):
+    """Warm the cache for many jobs at once, in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [j for j in job_ids if not (_status_cache.get(j) and (
+        (_status_cache[j][1] or {}).get("status") in _FINAL or time.time() - _status_cache[j][0] < 10))]
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for j, st in zip(todo, ex.map(_fetch_status, todo)):
+                _status_cache[j] = (time.time(), st)
 
 
 def _job_notes():
@@ -77,6 +105,7 @@ def in_openshorts():
     except (FileNotFoundError, json.JSONDecodeError):
         pending = []
     notes, out = _job_notes(), []
+    prefetch(pending)
     for jid in pending:
         st = _os_status(jid)
         if st and st.get("status") in ("processing", "queued"):
@@ -115,7 +144,33 @@ def status_bar():
     return f'<div class="statusbar">{" · ".join(parts)} · <a href="/history/queue" target="_top">open queue →</a></div>'
 
 
-STATUS_CSS = """.statusbar{background:var(--chip);border-bottom:1px solid var(--line);padding:8px 16px;font-size:13px}
+def status_json():
+    """Small, cheap snapshot for the pages' live status line."""
+    running = in_openshorts()
+    waiting = len(cutqueue.snapshot()["items"])
+    done = 0
+    try:
+        out_dir = os.environ.get("OUTPUT_DIR", "/var/lib/docker/volumes/openshorts_os_output/_data")
+        done = sum(1 for d in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, d, "stacked.json")))
+    except OSError:
+        pass
+    # "sig" changes when something finishes or the queue changes, not every second
+    sig = f"{sorted(j for j, _, _ in running)}|{waiting}|{done}|{len(yt.queue())}"
+    return {"bar": status_bar(), "sig": sig}
+
+
+# Live status line + "refresh" banner instead of reloading the whole page.
+LIVE_JS = """<div id="fresh" class="fresh" hidden>Something finished or the queue changed.
+<button class="btn sm primary" onclick="location.reload()">Refresh</button></div>
+<script>(function(){let first=null;async function tick(){try{const r=await fetch('/history/status.json',{cache:'no-store'});
+const d=await r.json();const b=document.querySelector('.statusbar');if(b)b.outerHTML=d.bar;
+if(first===null)first=d.sig;else if(d.sig!==first)document.getElementById('fresh').hidden=false;}catch(e){}}
+tick();setInterval(tick,10000);})();</script>"""
+
+STATUS_CSS = """.fresh{position:fixed;right:16px;bottom:16px;z-index:9;background:var(--card);border:1px solid var(--line);
+border-radius:10px;padding:10px 12px;box-shadow:0 4px 18px rgba(0,0,0,.15);font-size:14px;display:flex;gap:10px;align-items:center}
+.fresh[hidden]{display:none}
+.statusbar{background:var(--chip);border-bottom:1px solid var(--line);padding:8px 16px;font-size:13px}
 .statusbar.idle{color:var(--muted)}.statusbar a{color:var(--accent);text-decoration:none}"""
 
 
@@ -303,7 +358,4 @@ main{{max-width:1000px;margin:0 auto;padding:16px}}h2{{font-size:15px;margin:22p
 <p class="muted small">Clips you pressed Upload on while YouTube's daily upload limit was reached. They go up in this order, automatically, as soon as YouTube allows.</p>
 {yt_bar}
 {''.join(yt_html) or '<p class="muted">Nothing waiting for YouTube.</p>'}
-</main><script>
-// refresh while nothing is being edited or played
-setInterval(()=>{{const busy=document.querySelector('details[open]')||document.activeElement.tagName==='INPUT';if(!busy)location.replace('/history/queue')}},15000)
-</script></body></html>"""
+</main>{LIVE_JS}</body></html>"""

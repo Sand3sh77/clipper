@@ -227,6 +227,11 @@ def _status_bar():
     return queue_page.status_bar()
 
 
+def _live_js():
+    import queue_page
+    return queue_page.LIVE_JS
+
+
 def _status_css():
     import queue_page
     return queue_page.STATUS_CSS
@@ -310,7 +315,7 @@ img.cam{{width:160px;border-radius:6px;margin-top:6px;display:block;border:1px s
 <p class="muted small">{summary}</p>
 <div class="card"><table><thead><tr><th>Streamer</th><th>Credit</th><th>Status</th><th>Last spike</th><th>Clips today</th><th></th></tr></thead>
 <tbody>{''.join(rows) or '<tr><td colspan="6" class="muted">No streamers yet. Add one above.</td></tr>'}</tbody></table></div>
-</main><script>setTimeout(()=>{{if(!document.activeElement||document.activeElement.tagName!=='INPUT')location.replace('/history/streamers')}},15000)</script>
+</main>{_live_js()}
 </body></html>"""
 
 

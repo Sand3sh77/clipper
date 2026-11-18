@@ -154,6 +154,7 @@ def layout_note(j, n):
 
 def render(jobs, notes, msg=""):
     total_clips = sum(len(j["clips"]) for j in jobs)
+    queue_page.prefetch([j["id"] for j in jobs if not j["clips"]])   # one parallel round, cached
     done = yt.uploads()
     if not yt.configured():
         ytbar = '<span class="sub">YouTube: needs client_secret.json + YOUTUBE_REDIRECT_URI</span>'
@@ -257,10 +258,8 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
         out.append("</section>")
     out.append("""</main><script>
 function openEditor(id){try{localStorage.setItem('openshorts_session',JSON.stringify({jobId:id,status:'processing',timestamp:Date.now()}));}catch(e){}location.href='/';}
-// refresh while something is processing, unless a video is playing
-if(document.querySelector('.proc:not(.bad)'))setInterval(()=>{if(![...document.querySelectorAll('video')].some(v=>!v.paused))location.reload()},20000);
 function copyDesc(b){navigator.clipboard.writeText(b.dataset.desc).then(()=>{const t=b.textContent;b.textContent='Copied';setTimeout(()=>b.textContent=t,1200)});}
-</script></body></html>""")
+</script>""" + queue_page.LIVE_JS + "</body></html>")
     return "".join(out)
 
 
@@ -349,6 +348,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
         if u.path == "/history/streamers":
             return self.send_html(sm.render(q.get("msg", "")))
+        if u.path == "/history/status.json":
+            return self.send_json(200, queue_page.status_json())
         if u.path == "/history/queue":
             return self.send_html(queue_page.render(q.get("msg", ""), sm.nav("queue"), sm.NAV_CSS))
         if u.path.startswith("/history/cut/"):
