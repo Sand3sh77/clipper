@@ -90,11 +90,16 @@ def render_job(job_id, slug=None, force=False):
 
 
 def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
+    try:  # keep what earlier runs recorded (box, votes) for clips not re-rendered
+        with open(os.path.join(job_dir, "stacked.json")) as f:
+            previous = {int(k): v for k, v in json.load(f).items()}
+    except (FileNotFoundError, json.JSONDecodeError, ValueError):
+        previous = {}
     report = {}
     for n, short in enumerate(meta.get("shorts") or [], 1):
         out = os.path.join(job_dir, f"stacked_{base}_clip_{n}.mp4")
         if os.path.exists(out) and not force:
-            report[n] = {"stacked": True, "file": os.path.basename(out)}
+            report[n] = previous.get(n) or {"stacked": True, "file": os.path.basename(out)}
             continue
         start, end = float(short["start"]), float(short["end"])
         preview = os.path.join(PREVIEW_DIR, f"{slug}.jpg") if slug else None
