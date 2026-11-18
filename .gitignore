@@ -16,3 +16,6 @@ __pycache__/
 watcher/status.json
 watcher/streamers.yaml*
 watcher/config.yaml
+watcher/facecam.json
+watcher/facecam/
+watcher/stacked.json

@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Facecam store + stacked renders for finished OpenShorts jobs.
+
+  stack.py detect <slug>      find the facecam on the newest buffered chunk
+  stack.py render <job_id>    render stacked_*_clip_N.mp4 for every clip of a job
+
+The watcher calls the same functions on its own: detection once per live
+session (or when the Streamers page asks for a re-detect), rendering whenever
+one of its jobs completes.
+"""
+import fcntl
+import glob
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import layout  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FACECAM_FILE = os.path.join(HERE, "facecam.json")
+PREVIEW_DIR = os.path.join(HERE, "facecam")
+OUTPUT_DIR = os.environ.get("OS_OUTPUT_DIR", "/var/lib/docker/volumes/openshorts_os_output/_data")
+UPLOADS_DIR = os.environ.get("OS_UPLOADS_DIR", "/var/lib/docker/volumes/openshorts_os_uploads/_data")
+JOBS_LOG = os.path.join(HERE, "jobs.jsonl")
+
+
+def load_facecams():
+    try:
+        with open(FACECAM_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_facecam(slug, entry):
+    data = load_facecams()
+    data[slug] = entry
+    tmp = FACECAM_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, FACECAM_FILE)
+
+
+def detect_for(slug, video):
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    res = layout.detect_facecam(video, os.path.join(PREVIEW_DIR, f"{slug}.jpg"))
+    res["detected_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    save_facecam(slug, res)
+    return res
+
+
+def streamer_of(job_id):
+    try:
+        with open(JOBS_LOG) as f:
+            for line in f:
+                r = json.loads(line)
+                if r.get("job_id") == job_id:
+                    return r.get("streamer")
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def render_job(job_id, slug=None, force=False):
+    """Stack every clip whose own frames show a live facecam; the others keep
+    OpenShorts' render. Returns {clip_n: result} and writes stacked.json."""
+    slug = slug or streamer_of(job_id)
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    metas = glob.glob(os.path.join(job_dir, "*_metadata.json"))
+    if not metas:
+        return []
+    with open(metas[0]) as f:
+        meta = json.load(f)
+    base = os.path.basename(metas[0])[:-len("_metadata.json")]
+    src = os.path.join(UPLOADS_DIR, meta.get("source_video") or "")
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"source video gone: {src}")
+    words = [w for s in (meta.get("transcript") or {}).get("segments") or []
+             for w in (s.get("words") or [])]
+    # One render per job at a time: the watcher and a manual backfill can race.
+    lock = open(os.path.join(job_dir, ".stack.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        return _render_clips(job_id, job_dir, meta, base, src, words, slug, force)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
+    report = {}
+    for n, short in enumerate(meta.get("shorts") or [], 1):
+        out = os.path.join(job_dir, f"stacked_{base}_clip_{n}.mp4")
+        if os.path.exists(out) and not force:
+            report[n] = {"stacked": True, "file": os.path.basename(out)}
+            continue
+        start, end = float(short["start"]), float(short["end"])
+        preview = os.path.join(PREVIEW_DIR, f"{slug}.jpg") if slug else None
+        if preview:
+            os.makedirs(PREVIEW_DIR, exist_ok=True)
+        cam = layout.detect_facecam(src, preview + ".new.jpg" if preview else None, start, end)
+        if not cam.get("has_facecam"):
+            report[n] = {"stacked": False, "reason": f"no live facecam in this clip ({cam.get('votes')})"}
+            continue
+        if slug:  # remember the latest good box + preview for the Streamers page
+            os.replace(preview + ".new.jpg", preview)
+            save_facecam(slug, {**cam, "detected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "from_job": job_id})
+        geo = layout.render_stacked(src, start, end, cam["box"], words, out)
+        os.chmod(out, 0o644)
+        report[n] = {"stacked": True, "file": os.path.basename(out), "box": cam["box"], "votes": cam["votes"],
+                     "top_h": geo["top_h"], "cam_h": geo["cam_h"]}
+    with open(os.path.join(job_dir, "stacked.json"), "w") as f:
+        json.dump(report, f, indent=1)
+    os.chmod(os.path.join(job_dir, "stacked.json"), 0o644)
+    return report
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 or sys.argv[1] not in ("detect", "render"):
+        sys.exit(__doc__)
+    if sys.argv[1] == "detect":
+        chunks = sorted(glob.glob(os.path.join(HERE, "buffer", sys.argv[2], "*.ts")))
+        if len(chunks) < 2:
+            sys.exit("need at least two buffered chunks (the newest one is still being written)")
+        print(json.dumps(detect_for(sys.argv[2], chunks[-2])))
+    else:
+        t0 = time.time()
+        rep = render_job(sys.argv[2], force="--force" in sys.argv)
+        print(json.dumps({"clips": rep, "secs": round(time.time() - t0, 1)}))

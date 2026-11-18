@@ -72,18 +72,20 @@ def load_jobs():
                     meta = json.load(f)
             except (OSError, json.JSONDecodeError):
                 meta = {}
-        # clip number -> file, preferring the captioned ("subtitled_") render
+        # clip number -> file: stacked (gameplay over facecam) > captioned > raw
         clips = {}
+        clips_rank = {}
         for f in files:
             m = CLIP_RE.search(f)
             if not m:
                 continue
             n = int(m.group(1))
-            if n not in clips or f.startswith("subtitled_"):
-                clips[n] = f
+            rank = 2 if f.startswith("stacked_") else 1 if f.startswith("subtitled_") else 0
+            if n not in clips or rank > clips_rank[n]:
+                clips[n], clips_rank[n] = f, rank
         created = min((os.path.getmtime(os.path.join(path, f)) for f in files), default=os.path.getmtime(path))
         jobs.append({"id": name, "created": created, "updated": os.path.getmtime(path),
-                     "meta": meta, "clips": clips})
+                     "meta": meta, "clips": clips, "stacked": _stacked_report(path)})
     jobs.sort(key=lambda j: j["created"])
     for i, j in enumerate(jobs, 1):
         j["serial"] = i
@@ -102,6 +104,14 @@ def clip_info(j, n, note):
     return os.path.join(OUTPUT_DIR, j["id"], j["clips"][n]), s, title, desc
 
 
+def _stacked_report(job_path):
+    try:
+        with open(os.path.join(job_path, "stacked.json")) as f:
+            return {int(k): v for k, v in json.load(f).items()}
+    except (FileNotFoundError, json.JSONDecodeError, ValueError):
+        return {}
+
+
 def fmt_t(ts):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
@@ -112,6 +122,15 @@ def fmt_s(s):
     except (TypeError, ValueError):
         return "?"
     return f"{int(s // 60)}:{int(s % 60):02d}"
+
+
+def layout_note(j, n):
+    r = j.get("stacked", {}).get(n)
+    if j["clips"][n].startswith("stacked_"):
+        return ' · <span class="chip">gameplay + facecam</span>'
+    if r and not r.get("stacked"):
+        return f' · <span title="{e(r.get("reason", ""))}">center crop (no live facecam)</span>'
+    return ""
 
 
 def render(jobs, notes, msg=""):
@@ -182,7 +201,7 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
                              f'{"Upload to YouTube" if yt.connected() else "YouTube post preview"}</a>')
                 out.append(f"""<div class="clip"><video src="{url}" controls preload="metadata" playsinline></video>
 <h3>{n}. {e(str(title))}</h3>
-<p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}</p>
+<p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}{layout_note(j, n)}</p>
 {f'<p>Hook: {e(str(s["viral_hook_text"]))}</p>' if s.get("viral_hook_text") else ''}
 <div class="row"><button class="btn" data-desc="{e(desc)}" onclick="copyDesc(this)">Copy description</button>
 <a class="btn" href="{url}" download>Download</a>{ytbtn}</div></div>""")
@@ -270,6 +289,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
         if u.path == "/history/streamers":
             return self.send_html(sm.render(q.get("msg", "")))
+        m = re.match(r"^/history/facecam/([a-z0-9_-]+)\.jpg$", u.path)
+        if m:
+            p = sm.facecam_jpeg(m.group(1))
+            if not p:
+                self.send_error(404)
+                return
+            with open(p, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if u.path == "/history/youtube":
             job_id, n = q.get("job", ""), q.get("n", "")
             j = next((x for x in load_jobs() if x["id"] == job_id), None) if JOB_RE.match(job_id) else None

@@ -22,6 +22,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER_DIR = os.path.join(REPO, "watcher")
 STREAMERS_FILE = os.path.join(WATCHER_DIR, "streamers.yaml")
 STATUS_FILE = os.path.join(WATCHER_DIR, "status.json")
+FACECAM_FILE = os.path.join(WATCHER_DIR, "facecam.json")
+FACECAM_DIR = os.path.join(WATCHER_DIR, "facecam")
 TRIGGER = [os.path.join(WATCHER_DIR, ".venv", "bin", "python"), "-I", os.path.join(WATCHER_DIR, "trigger.py")]
 OPENSHORTS_API = os.environ.get("OPENSHORTS_API", "http://127.0.0.1:8510")
 SLUG_RE = re.compile(r"^[a-z0-9_-]{2,40}$")
@@ -156,8 +158,24 @@ def fmt_ago(iso):
     return f"{int(s)}s ago" if s < 90 else f"{int(s // 60)} min ago" if s < 5400 else f"{s / 3600:.1f} h ago"
 
 
+def facecam_jpeg(slug):
+    """Path of the preview frame with the detected webcam box, if any."""
+    if not SLUG_RE.match(slug or ""):
+        return None
+    p = os.path.join(FACECAM_DIR, f"{slug}.jpg")
+    return p if os.path.isfile(p) else None
+
+
+def _facecams():
+    try:
+        with open(FACECAM_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
 def render(msg=""):
-    items, status, today = load_list(), load_status(), clips_today()
+    items, status, today, cams = load_list(), load_status(), clips_today(), _facecams()
     live_st = status.get("streamers") or {}
     rows = []
     for s in items:
@@ -174,6 +192,12 @@ def render(msg=""):
                      + ('<span class="chip">chat</span>' if st.get("chat_connected") else ""))
         else:
             state = '<span class="chip">offline</span>'
+        cam = cams.get(slug) or {}
+        camhtml = (f'<a href="/history/facecam/{e(slug)}.jpg?t={e(str(cam.get("detected_at", "")))}" target="_blank" rel="noopener">'
+                   f'<img class="cam" src="/history/facecam/{e(slug)}.jpg?t={e(str(cam.get("detected_at", "")))}" '
+                   f'alt="Detected webcam box for {e(slug)}"></a><div class="muted small">webcam box · {e(fmt_ago(cam.get("detected_at")))}</div>'
+                   if cam.get("has_facecam") and facecam_jpeg(slug) else
+                   '<div class="muted small">webcam: found on the first clip</div>')
         title = f'<div class="muted small">{e(str(st.get("title") or ""))}{" · " + str(st["viewers"]) + " viewers" if st.get("viewers") else ""}</div>' if st.get("live") else ""
         sp = st.get("last_spike")
         spike = (f'{fmt_ago(sp["time"])} · {sp.get("ratio")}×' + (" + audio" if sp.get("audio_spike") else "")) if sp else "—"
@@ -181,7 +205,7 @@ def render(msg=""):
         def form(action, label, cls="btn", extra=""):
             return (f'<form method="post"><input type="hidden" name="action" value="{action}">'
                     f'<input type="hidden" name="slug" value="{e(slug)}">{extra}<button class="{cls}">{label}</button></form>')
-        rows.append(f"""<tr><td><a href="https://kick.com/{e(slug)}" target="_blank" rel="noopener">{e(slug)}</a>{title}</td>
+        rows.append(f"""<tr><td><a href="https://kick.com/{e(slug)}" target="_blank" rel="noopener">{e(slug)}</a>{title}{camhtml}</td>
 <td><form method="post" class="credit"><input type="hidden" name="action" value="credit"><input type="hidden" name="slug" value="{e(slug)}">
 @<input name="credit" value="{e(str(s.get('credit') or slug))}" size="12" aria-label="credit for {e(slug)}"><button class="btn sm">save</button></form></td>
 <td>{state}<div class="muted small">{e(level)}</div></td><td>{e(spike)}</td><td>{today.get(slug, 0)}</td>
@@ -209,6 +233,7 @@ form{{display:inline}}.actions form{{margin:0 4px 4px 0}}
 .btn.sm{{padding:2px 7px;font-size:12px}}.btn.danger{{color:var(--live)}}.btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}
 input{{font:inherit;font-size:14px;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg)}}
 .add{{display:flex;gap:8px;flex-wrap:wrap;align-items:center}}
+img.cam{{width:160px;border-radius:6px;margin-top:6px;display:block;border:1px solid var(--line)}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:16px}}
 @media (max-width:760px){{table,thead,tbody,tr,td{{display:block}}thead{{display:none}}tr{{border-bottom:1px solid var(--line);padding:8px 0}}td{{border:0;padding:4px 0}}}}
 </style></head><body>

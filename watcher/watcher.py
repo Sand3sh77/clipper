@@ -32,6 +32,9 @@ import uuid
 import websockets
 import yaml
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stack  # noqa: E402  (stacked gameplay-over-facecam renders)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
 for _k, _v in CFG["paths"].items():           # relative paths are relative to this folder
@@ -427,6 +430,22 @@ async def cut_worker():
             cut_queue.task_done()
 
 
+_stack_lock = None
+
+
+async def stack_job(jid):
+    """Gameplay-on-top / facecam-below render of a finished job, one at a time."""
+    global _stack_lock
+    _stack_lock = _stack_lock or asyncio.Lock()
+    async with _stack_lock:
+        try:
+            rep = await asyncio.to_thread(stack.render_job, jid)
+            ok = sum(1 for r in rep.values() if r.get("stacked")) if isinstance(rep, dict) else 0
+            log.info("job %s stacked %d/%d clips", jid, ok, len(rep or {}))
+        except Exception as e:  # noqa: BLE001 - OpenShorts' own render is still there
+            log.error("job %s stacking failed: %s", jid, e)
+
+
 async def jobs_loop():
     while True:
         for jid in list(pending_jobs):
@@ -436,6 +455,8 @@ async def jobs_loop():
                 pending_jobs.discard(jid)
                 n = len((body.get("result") or {}).get("clips") or [])
                 log.info("job %s %s (%d clips)", jid, status, n)
+                if status == "completed" and n:
+                    asyncio.create_task(stack_job(jid))
         await asyncio.sleep(20)
 
 
