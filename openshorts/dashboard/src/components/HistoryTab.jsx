@@ -5,7 +5,7 @@ import { apiJson } from '../lib/api';
 // The signed-in user's saved video library (stored in R2). Private, signed links.
 // Videos are grouped by project (job); re-openable projects get a "reopen"
 // action that restores the whole job for further editing in the Clip Generator.
-export default function HistoryTab({ onReopenProject }) {
+export default function HistoryTab({ onReopenProject, selfHosted = false }) {
   const [videos, setVideos] = useState(null);
   const [projects, setProjects] = useState({});
   const [reopening, setReopening] = useState(null);
@@ -56,11 +56,18 @@ export default function HistoryTab({ onReopenProject }) {
 
   return (
     <div className="h-full overflow-y-auto p-8 max-w-5xl mx-auto animate-fade">
-      <p className="eyebrow mb-1.5">07 · HISTORY</p>
-      <h1 className="font-display lowercase text-2xl text-ink mb-2">Your library</h1>
-      <p className="text-muted text-sm mb-8 lowercase">
-        All the shorts you've generated, saved while your plan is active. Kept for 7 days after your plan ends. Reopen a project to keep editing its clips.
-      </p>
+      <p className="eyebrow mb-1.5">07 · {selfHosted ? 'PROJECTS' : 'HISTORY'}</p>
+      <h1 className="font-display lowercase text-2xl text-ink mb-2">{selfHosted ? 'Your projects' : 'Your library'}</h1>
+      {selfHosted ? (
+        <p className="text-muted text-sm mb-8 lowercase">
+          Every finished project on this server, newest first, kept for 7 days. Reopen one to keep editing its clips.{' '}
+          <a href="/history" className="text-brass hover:text-ink underline">Clip history</a> has descriptions, credits and YouTube upload.
+        </p>
+      ) : (
+        <p className="text-muted text-sm mb-8 lowercase">
+          All the shorts you've generated, saved while your plan is active. Kept for 7 days after your plan ends. Reopen a project to keep editing its clips.
+        </p>
+      )}
 
       {error && <p className="text-danger text-sm">{error}</p>}
       {reopenError && <p className="text-danger text-sm mb-4">{reopenError}</p>}

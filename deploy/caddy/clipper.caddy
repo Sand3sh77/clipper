@@ -10,6 +10,11 @@ clips.example.com {
     handle /history* {
         reverse_proxy 127.0.0.1:8513
     }
+    # Self-hosted data for the dashboard's built-in History tab
+    @clipperapi path_regexp ^/api/(history|projects|projects/[0-9a-f-]{36}/restore)$
+    handle @clipperapi {
+        reverse_proxy 127.0.0.1:8513
+    }
     handle {
         reverse_proxy 127.0.0.1:8511 {
             # The dashboard's Vite dev server only accepts known Host headers.
