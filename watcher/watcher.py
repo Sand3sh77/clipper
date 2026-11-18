@@ -110,6 +110,7 @@ class Streamer:
         self.chat_since = None
         self.last_fire = 0.0
         self.last_spike = None
+        self.last_cut_t = 0.0          # spike time of the last cut we queued
         self.title = None
         self.viewers = None
         self.tasks = []
@@ -296,12 +297,19 @@ class Streamer:
         return a_now - a_base >= CFG["spike"]["audio_db_over_baseline"], round(a_now, 1), round(a_base, 1)
 
     def on_spike(self, t, sig):
+        c = CFG["cut"]
+        window = c["before_seconds"] + c["after_seconds"]
+        overlap = window - (t - self.last_cut_t)
+        if overlap > window / 2:
+            log.info("[%s] spike merged: its cut would overlap the previous one by %ds", self.slug, int(overlap))
+            return
         if disk_paused:
             log.warning("[%s] spike skipped: disk below %s GB", self.slug, CFG["disk"]["pause_below_gb"])
             return
         if len(pending_jobs) + cut_queue.qsize() >= CFG["cut"]["max_queued_jobs"]:
             log.warning("[%s] spike skipped: %d jobs already queued", self.slug, len(pending_jobs) + cut_queue.qsize())
             return
+        self.last_cut_t = t
         asyncio.create_task(self._schedule_cut(t, sig))
 
     async def _schedule_cut(self, t, sig):
