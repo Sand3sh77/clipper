@@ -193,8 +193,33 @@ def caption_events(words, start, end):
     for c in chunks:
         for i, w in enumerate(c):
             t1 = c[i + 1][0] if i + 1 < len(c) else min(w[1] + 0.25, end - start)
-            events.append((w[0], max(t1, w[0] + 0.05), [x[2] for x in c], i))
-    return events
+            events.append([w[0], max(t1, w[0] + 0.05), [x[2] for x in c], i])
+    return clean_timeline(events, end - start)
+
+
+def clean_timeline(events, total, lead=0.05, bridge=0.35, min_len=0.08):
+    """One caption on screen at a time: sort by start, end each event exactly
+    where the next one begins (Whisper word times overlap a little), bridge
+    short gaps so the text does not flicker, and show everything `lead`
+    seconds early because word times land slightly late."""
+    events.sort(key=lambda x: x[0])
+    out = []
+    for i, (t0, t1, words, active) in enumerate(events):
+        t0, t1 = max(0.0, t0 - lead), max(0.0, t1 - lead)
+        if out and t0 < out[-1][1]:                 # starts before the previous ends
+            t0 = out[-1][1]
+        nxt = max(0.0, events[i + 1][0] - lead) if i + 1 < len(events) else None
+        if nxt is not None and (t1 > nxt or nxt - t1 < bridge):
+            t1 = nxt                                 # hand over exactly at the next caption
+        t1 = min(t1, total)
+        if t1 - t0 >= min_len:
+            out.append((t0, t1, words, active))
+        elif out and out[-1][2] == words:            # too short to show: let the previous one run on
+            out[-1] = (out[-1][0], max(out[-1][1], t1), out[-1][2], out[-1][3])
+    for k in range(len(out) - 1):                    # close any short gap left by dropped events
+        if 0 < out[k + 1][0] - out[k][1] < bridge:
+            out[k] = (out[k][0], out[k + 1][0], out[k][2], out[k][3])
+    return out
 
 
 def write_ass(path, events, seam_y, hook=None, hook_secs=2.2):

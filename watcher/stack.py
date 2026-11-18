@@ -3,6 +3,7 @@
 
   stack.py detect <slug>      find the facecam on the newest buffered chunk
   stack.py render <job_id>    render stacked_*_clip_N.mp4 for every clip of a job
+  stack.py recaption [ids]    re-render stacked/viral files with the current captions
 
 The watcher calls the same functions on its own: detection once per live
 session (or when the Streamers page asks for a re-detect), rendering whenever
@@ -190,7 +191,53 @@ def _viral(job_dir, base, n, short, src, words, entry, force):
         entry["viral_error"] = str(e)[-300:]
 
 
+def recaption_job(job_id):
+    """Re-render the stacked and viral versions of a job with the current caption
+    code, reusing the webcam boxes already recorded (no new Claude calls)."""
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    try:
+        with open(os.path.join(job_dir, "stacked.json")) as f:
+            rep = {int(k): v for k, v in json.load(f).items()}
+        meta_path = glob.glob(os.path.join(job_dir, "*_metadata.json"))[0]
+    except (FileNotFoundError, IndexError, json.JSONDecodeError, ValueError):
+        return 0
+    with open(meta_path) as f:
+        meta = json.load(f)
+    src = os.path.join(UPLOADS_DIR, meta.get("source_video") or "")
+    if not os.path.isfile(src):
+        return 0
+    words = [w for s in (meta.get("transcript") or {}).get("segments") or [] for w in (s.get("words") or [])]
+    shorts = meta.get("shorts") or []
+    done = 0
+    lock = open(os.path.join(job_dir, ".stack.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        for n, r in rep.items():
+            if not (r.get("stacked") and r.get("box")) or not (0 < n <= len(shorts)):
+                continue
+            stacked = os.path.join(job_dir, r["file"])
+            if not os.path.exists(stacked):
+                continue                                   # clip was deleted
+            sh = shorts[n - 1]
+            layout.render_stacked(src, float(sh["start"]), float(sh["end"]), r["box"], words, stacked)
+            done += 1
+            if r.get("viral") and os.path.exists(os.path.join(job_dir, r["viral"])):
+                viral.render_viral(src, float(sh["start"]), float(sh["end"]), r["box"], words,
+                                   sh.get("viral_hook_text"), os.path.join(job_dir, r["viral"]), peak=r.get("peak"))
+                done += 1
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    return done
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "recaption":
+        jobs = sys.argv[2:] or sorted(os.path.basename(os.path.dirname(p))
+                                      for p in glob.glob(os.path.join(OUTPUT_DIR, "*", "stacked.json")))
+        for jid in jobs:
+            print(jid[:8], recaption_job(jid), "file(s) re-rendered", flush=True)
+        sys.exit(0)
     if len(sys.argv) < 3 or sys.argv[1] not in ("detect", "render"):
         sys.exit(__doc__)
     if sys.argv[1] == "detect":
