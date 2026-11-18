@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I drops the script dir
+import seo  # noqa: E402
 import streamers as sm  # noqa: E402
 import youtube as yt  # noqa: E402
 
@@ -176,13 +177,9 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
                     vid = e(done[key]["video_id"])
                     ytbtn = (f'<a class="btn ok" href="https://studio.youtube.com/video/{vid}/edit" target="_blank" '
                              f'rel="noopener">✓ On YouTube ({e(done[key].get("privacy", "private"))}) — open in Studio</a>')
-                elif yt.connected():
-                    ytbtn = (f'<form method="post" action="/history/upload" onsubmit="this.querySelector(\'button\').disabled=true;'
-                             f'this.querySelector(\'button\').textContent=\'Uploading…\'">'
-                             f'<input type="hidden" name="job" value="{j["id"]}"><input type="hidden" name="n" value="{n}">'
-                             f'<button class="btn">Upload to YouTube</button></form>')
                 else:
-                    ytbtn = ""
+                    ytbtn = (f'<a class="btn" href="/history/youtube?{urlencode({"job": j["id"], "n": n})}">'
+                             f'{"Upload to YouTube" if yt.connected() else "YouTube post preview"}</a>')
                 out.append(f"""<div class="clip"><video src="{url}" controls preload="metadata" playsinline></video>
 <h3>{n}. {e(str(title))}</h3>
 <p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}</p>
@@ -196,6 +193,51 @@ function openEditor(id){try{localStorage.setItem('openshorts_session',JSON.strin
 function copyDesc(b){navigator.clipboard.writeText(b.dataset.desc).then(()=>{const t=b.textContent;b.textContent='Copied';setTimeout(()=>b.textContent=t,1200)});}
 </script></body></html>""")
     return "".join(out)
+
+
+def render_yt_form(j, n, note, refresh=False):
+    path, s, _, _ = clip_info(j, n, note)
+    streamer = str(note.get("credit") or note.get("streamer") or "streamer")
+    m = seo.generate(f"{j['id']}/{n}", j["meta"], s, streamer, note.get("channel_url"), refresh=refresh)
+    url = f"/videos/{j['id']}/{quote(j['clips'][n])}"
+    connected = yt.connected()
+    src = "written by Claude" if m.get("source") == "claude" else "template (Claude unavailable)"
+    q = urlencode({"job": j["id"], "n": n})
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>YouTube Post</title>
+<style>
+:root{{--bg:#f6f6f4;--card:#fff;--fg:#1d1d1b;--muted:#6b6b66;--line:#e2e2dc;--accent:#2f6fde;--chip:#eef1f7}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#141414;--card:#1e1e1e;--fg:#ececea;--muted:#9a9a94;--line:#2e2e2e;--accent:#7aa7ff;--chip:#262a33}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
+header{{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:2}}
+header h1{{font-size:18px;margin:0}}{sm.NAV_CSS}
+main{{max-width:1000px;margin:0 auto;padding:16px;display:grid;grid-template-columns:minmax(200px,300px) 1fr;gap:20px}}
+@media (max-width:720px){{main{{grid-template-columns:1fr}}}}
+video{{width:100%;aspect-ratio:9/16;background:#000;border-radius:10px}}
+label{{display:block;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin:14px 0 4px}}
+input,textarea{{width:100%;font:inherit;font-size:14px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg)}}
+textarea{{min-height:190px;resize:vertical}}.muted{{color:var(--muted);font-size:12px}}
+.btn{{border:1px solid var(--line);background:transparent;color:var(--accent);border-radius:7px;padding:7px 14px;font:inherit;font-size:14px;cursor:pointer;text-decoration:none;display:inline-block}}
+.btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}.btn:disabled{{opacity:.5;cursor:not-allowed}}
+.row{{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;align-items:center}}
+</style></head><body>
+<header><h1>YouTube post · #{j['serial']} clip {n}</h1>{sm.nav("history")}</header>
+<main><div><video src="{url}" controls playsinline preload="metadata"></video>
+<p class="muted">@{e(streamer)} · audio language: {e(str(m.get("audio_language") or "?"))} · copy {e(src)}</p></div>
+<form method="post" action="/history/upload" onsubmit="const b=this.querySelector('button[type=submit]');b.disabled=true;b.textContent='Uploading…'">
+<input type="hidden" name="job" value="{j['id']}"><input type="hidden" name="n" value="{n}">
+<label for="t">Title <span id="tc"></span></label>
+<input id="t" name="title" maxlength="100" value="{e(m['title'])}" oninput="tc.textContent=this.value.length+'/100'">
+<label for="d">Description</label>
+<textarea id="d" name="description" maxlength="4900">{e(m['description'])}</textarea>
+<p class="muted">The first three hashtags show above the title. The credit line is kept even if removed.</p>
+<label for="g">Tags (comma separated)</label>
+<input id="g" name="tags" value="{e(', '.join(m['tags']))}">
+<div class="row"><button type="submit" class="btn primary"{'' if connected else ' disabled'}>Upload to YouTube (private)</button>
+<a class="btn" href="/history/youtube?{q}&refresh=1">Rewrite with Claude</a>
+<a class="btn" href="/history#job-{j['serial']}">Back</a></div>
+{'' if connected else '<p class="muted">Connect YouTube on the Clip history page to enable upload.</p>'}
+</form></main><script>tc.textContent=t.value.length+'/100'</script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,6 +270,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
         if u.path == "/history/streamers":
             return self.send_html(sm.render(q.get("msg", "")))
+        if u.path == "/history/youtube":
+            job_id, n = q.get("job", ""), q.get("n", "")
+            j = next((x for x in load_jobs() if x["id"] == job_id), None) if JOB_RE.match(job_id) else None
+            if not j or not n.isdigit() or int(n) not in j["clips"]:
+                return self.back("That clip no longer exists.")
+            return self.send_html(render_yt_form(j, int(n), watcher_notes().get(job_id, {}), q.get("refresh") == "1"))
         if u.path == "/api/history":
             return self.send_json(200, sm.api_history(load_jobs(), watcher_notes()))
         if u.path == "/api/projects":
@@ -274,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
             code, obj = sm.api_restore(m.group(1), load_jobs(), watcher_notes())
             return self.send_json(code, obj)
         n_len = int(self.headers.get("Content-Length") or 0)
-        form = {k: v[0] for k, v in parse_qs(self.rfile.read(min(n_len, 4096)).decode()).items()}
+        form = {k: v[0] for k, v in parse_qs(self.rfile.read(min(n_len, 32768)).decode()).items()}
         if path == "/history/streamers":
             msg = sm.handle_post(form)
             return self.redirect("/history/streamers?" + urlencode({"msg": msg}))
@@ -288,10 +336,18 @@ class Handler(BaseHTTPRequestHandler):
         if not j or int(n) not in j["clips"]:
             return self.back("That clip no longer exists.")
         note = watcher_notes().get(job_id, {})
-        path, _, title, desc = clip_info(j, int(n), note)
-        tags = ["Shorts", "GTA6", "GTA"] + ([str(note["credit"])] if note.get("credit") else [])
+        path, s, _, _ = clip_info(j, int(n), note)
+        streamer = str(note.get("credit") or note.get("streamer") or "streamer")
+        gen = seo.generate(f"{job_id}/{n}", j["meta"], s, streamer, note.get("channel_url"))
+        title = (form.get("title") or gen["title"]).strip()[:100]
+        desc = (form.get("description") or gen["description"]).strip()
+        if note.get("credit") or note.get("streamer"):
+            credit = f"Credit: @{streamer}"
+            if credit.lower() not in desc.lower():         # clipping programs require the credit
+                desc = f"{desc}\n\n{credit}" + (f" (live on Kick: {note['channel_url']})" if note.get("channel_url") else "")
+        tags = [t.strip() for t in (form.get("tags") or ", ".join(gen["tags"])).split(",") if t.strip()]
         try:
-            vid = yt.upload(f"{job_id}/{n}", path, title, desc + "\n\n#Shorts", tags)
+            vid = yt.upload(f"{job_id}/{n}", path, title, desc[:4900], tags, audio_lang=gen.get("audio_language"))
         except Exception as ex:  # noqa: BLE001 - show the reason on the page
             return self.back(f"Upload failed for #{j['serial']} clip {n}: {ex}")
         msg = f"Uploaded #{j['serial']} clip {n} as private: https://youtu.be/{vid}"

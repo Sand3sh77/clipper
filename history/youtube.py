@@ -8,6 +8,7 @@ Uploads are private: unaudited API projects can only upload private videos.
 """
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -110,14 +111,23 @@ def _clean_title(t):
     return (t[:97] + "...") if len(t) > 100 else (t or "Clip")
 
 
-def upload(key, path, title, description, tags):
+def upload(key, path, title, description, tags, audio_lang=None):
     """Resumable upload of one file. Returns the YouTube video id."""
     with _lock:
         done = uploads().get(key)
         if done:
             return done["video_id"]
-        meta = {"snippet": {"title": _clean_title(title), "description": description[:4900],
-                            "tags": tags[:15], "categoryId": CATEGORY_GAMING},
+        clean_tags, total = [], 0
+        for t in tags:                                  # YouTube: 500 chars for all tags together
+            t = " ".join(str(t).replace("<", "").replace(">", "").split())[:60]
+            if t and total + len(t) + 1 <= 450:
+                clean_tags.append(t)
+                total += len(t) + 1
+        snippet = {"title": _clean_title(title), "description": description[:4900],
+                   "tags": clean_tags, "categoryId": CATEGORY_GAMING, "defaultLanguage": "en"}
+        if audio_lang and re.fullmatch(r"[a-z]{2,3}", str(audio_lang)):
+            snippet["defaultAudioLanguage"] = audio_lang
+        meta = {"snippet": snippet,
                 "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
         size = os.path.getsize(path)
         hdr = {"Authorization": f"Bearer {_access_token()}", "Content-Type": "application/json; charset=UTF-8",
