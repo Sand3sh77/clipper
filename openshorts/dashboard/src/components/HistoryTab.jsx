@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Loader2, Download, Film, FolderOpen } from 'lucide-react';
+import { Loader2, Download, Film, FolderOpen, Youtube } from 'lucide-react';
 import { apiJson } from '../lib/api';
 
 // The signed-in user's saved video library (stored in R2). Private, signed links.
@@ -11,6 +11,27 @@ export default function HistoryTab({ onReopenProject, selfHosted = false }) {
   const [reopening, setReopening] = useState(null);
   const [reopenError, setReopenError] = useState('');
   const [error, setError] = useState('');
+  // Self-hosted: one-click YouTube upload through the history service.
+  const [ytBusy, setYtBusy] = useState(null);
+  const [ytDone, setYtDone] = useState({});
+  const [ytMsg, setYtMsg] = useState('');
+
+  const uploadToYouTube = async (v) => {
+    if (ytBusy) return;
+    setYtBusy(v.id);
+    setYtMsg('');
+    try {
+      const body = new URLSearchParams({ job: v.job_id, n: String(v.clip_n), version: v.has_viral ? 'viral' : 'plain' });
+      const res = await fetch('/history/upload', { method: 'POST', headers: { Accept: 'application/json' }, body });
+      const d = await res.json();
+      if (d.ok) setYtDone((m) => ({ ...m, [v.id]: d.video_id }));
+      setYtMsg(d.message || (d.ok ? 'Uploaded.' : 'Upload failed.'));
+    } catch (e) {
+      setYtMsg('Upload failed: ' + e.message);
+    } finally {
+      setYtBusy(null);
+    }
+  };
 
   useEffect(() => {
     apiJson('/api/history')
@@ -71,6 +92,7 @@ export default function HistoryTab({ onReopenProject, selfHosted = false }) {
 
       {error && <p className="text-danger text-sm">{error}</p>}
       {reopenError && <p className="text-danger text-sm mb-4">{reopenError}</p>}
+      {ytMsg && <p className="text-sm mb-4 text-ink">{ytMsg}</p>}
 
       {videos && videos.length === 0 && (
         <div className="text-center py-20 text-muted">
@@ -120,6 +142,18 @@ export default function HistoryTab({ onReopenProject, selfHosted = false }) {
                           <Download size={14} /> Download
                         </a>
                       </div>
+                      {selfHosted && v.clip_n != null && ((ytDone[v.id] || v.youtube_id) ? (
+                        <a href={`https://studio.youtube.com/video/${ytDone[v.id] || v.youtube_id}/edit`} target="_blank" rel="noopener noreferrer"
+                           className="mt-2 text-micro font-mono uppercase text-brass hover:text-ink flex items-center gap-1">
+                          <Youtube size={14} /> On YouTube (private) · open in Studio
+                        </a>
+                      ) : (
+                        <button onClick={() => uploadToYouTube(v)} disabled={!!ytBusy}
+                                className="btn-ghost mt-2 w-full px-2 py-1.5 text-xs flex items-center justify-center gap-1"
+                                title={v.has_viral ? 'Uploads the viral edit with Claude-written title, description and tags' : 'Uploads with Claude-written title, description and tags'}>
+                          {ytBusy === v.id ? <><Loader2 size={14} className="animate-spin" /> uploading…</> : <><Youtube size={14} /> Upload to YouTube</>}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 ))}

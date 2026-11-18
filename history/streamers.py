@@ -256,17 +256,22 @@ def _iso(ts):
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def api_history(jobs, notes):
-    """Shape of the cloud /api/history: newest first, one entry per clip."""
+def api_history(jobs, notes, uploads=None):
+    """Shape of the cloud /api/history: newest first, one entry per clip, plus
+    clip_n / has_viral / youtube_id for the self-hosted YouTube button."""
+    uploads = uploads or {}
     videos = []
     for j in reversed(jobs):
         shorts = j["meta"].get("shorts") or []
         for n in sorted(j["clips"]):
             s = shorts[n - 1] if 0 < n <= len(shorts) and isinstance(shorts[n - 1], dict) else {}
             url = f"/videos/{j['id']}/{urllib.request.quote(j['clips'][n])}"
-            videos.append({"id": f"{j['id']}-{n}", "job_id": j["id"],
+            yt_done = uploads.get(f"{j['id']}/{n}") or {}
+            videos.append({"id": f"{j['id']}-{n}", "job_id": j["id"], "clip_n": n,
                            "title": s.get("video_title_for_youtube_short") or f"Clip {n}",
-                           "view_url": url, "download_url": url, "created_at": _iso(j["created"])})
+                           "view_url": url, "download_url": url, "created_at": _iso(j["created"]),
+                           "has_viral": bool(j.get("viral", {}).get(n)),
+                           "youtube_id": yt_done.get("video_id")})
     return {"videos": videos}
 
 

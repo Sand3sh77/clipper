@@ -177,6 +177,7 @@ main{{max-width:1100px;margin:0 auto;padding:16px}}
 .empty{{color:var(--muted);text-align:center;padding:48px 0}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;white-space:pre-wrap}}
 form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
+.btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}.btn:disabled{{opacity:.6}}
 {sm.NAV_CSS}
 </style></head><body>
 <header><h1>Clip history</h1><span class="sub">{len(jobs)} jobs · {total_clips} clips · kept {RETENTION_S // 86400} days</span>
@@ -208,9 +209,18 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
                     vid = e(done[key]["video_id"])
                     ytbtn = (f'<a class="btn ok" href="https://studio.youtube.com/video/{vid}/edit" target="_blank" '
                              f'rel="noopener">✓ On YouTube ({e(done[key].get("privacy", "private"))}) — open in Studio</a>')
+                elif yt.connected():
+                    # One click: generated SEO copy, viral edit when there is one.
+                    ver = "viral" if j.get("viral", {}).get(n) else "plain"
+                    ytbtn = (f'<form method="post" action="/history/upload" onsubmit="const b=this.querySelector(\'button\');'
+                             f'b.disabled=true;b.textContent=\'Uploading… (up to a minute)\'">'
+                             f'<input type="hidden" name="job" value="{j["id"]}"><input type="hidden" name="n" value="{n}">'
+                             f'<input type="hidden" name="version" value="{ver}">'
+                             f'<button class="btn primary">Upload to YouTube</button></form>'
+                             f'<a class="btn" href="/history/youtube?{urlencode({"job": j["id"], "n": n})}">edit first</a>')
                 else:
                     ytbtn = (f'<a class="btn" href="/history/youtube?{urlencode({"job": j["id"], "n": n})}">'
-                             f'{"Upload to YouTube" if yt.connected() else "YouTube post preview"}</a>')
+                             f'YouTube post preview</a>')
                 out.append(f"""<div class="clip"><video src="{url}" controls preload="metadata" playsinline></video>
 <h3>{n}. {e(str(title))}</h3>
 <p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}{layout_note(j, n)}</p>
@@ -289,7 +299,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def back(self, msg):
+    def back(self, msg, code=400):
+        if "application/json" in (self.headers.get("Accept") or ""):
+            return self.send_json(code, {"ok": code == 200, "message": msg})
         self.redirect("/history?" + urlencode({"msg": msg}))
 
     def do_GET(self):
@@ -331,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.back("That clip no longer exists.")
             return self.send_html(render_yt_form(j, int(n), watcher_notes().get(job_id, {}), q.get("refresh") == "1"))
         if u.path == "/api/history":
-            return self.send_json(200, sm.api_history(load_jobs(), watcher_notes()))
+            return self.send_json(200, sm.api_history(load_jobs(), watcher_notes(), yt.uploads()))
         if u.path == "/api/projects":
             return self.send_json(200, sm.api_projects(load_jobs(), watcher_notes()))
         if u.path.rstrip("/") not in ("/history", ""):
@@ -407,6 +419,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as ex:  # noqa: BLE001 - show the reason on the page
             return self.back(f"Upload failed for #{j['serial']} clip {n}: {ex}")
         msg = f"Uploaded #{j['serial']} clip {n} as private: https://youtu.be/{vid}"
+        if "application/json" in (self.headers.get("Accept") or ""):
+            return self.send_json(200, {"ok": True, "message": msg, "video_id": vid,
+                                        "studio_url": f"https://studio.youtube.com/video/{vid}/edit"})
         self.redirect("/history?" + urlencode({"msg": msg}) + f"#job-{j['serial']}")
 
 
