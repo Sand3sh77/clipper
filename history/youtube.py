@@ -108,6 +108,22 @@ def uploads():
         return {}
 
 
+STATE = {"next_try": None, "last_try": None, "last_result": None, "running": False}
+
+
+def move_queued(key, where):
+    """where: up | down | top"""
+    with _lock:
+        items = queue()
+        i = next((k for k, q in enumerate(items) if q["key"] == key), None)
+        if i is None:
+            return False
+        it = items.pop(i)
+        items.insert({"up": max(0, i - 1), "down": min(len(items), i + 1), "top": 0}[where], it)
+        _save_queue(items)
+    return True
+
+
 class LimitReached(RuntimeError):
     """YouTube refused because of the channel's upload cap or the API quota."""
 
@@ -138,6 +154,19 @@ def dequeue(key):
 
 def drain():
     """Upload queued clips in order; stop at the first limit error. Returns (done, left, last_error)."""
+    if STATE["running"]:
+        return 0, len(queue()), "already uploading"
+    STATE["running"] = True
+    try:
+        res = _drain()
+    finally:
+        STATE["running"] = False
+    STATE["last_try"] = time.time()
+    STATE["last_result"] = (f"uploaded {res[0]}, {res[1]} left" + (f" ({res[2]})" if res[2] else ""))
+    return res
+
+
+def _drain():
     done, err = 0, None
     for item in list(queue()):
         if item["key"] in uploads() or not os.path.exists(item["path"]):

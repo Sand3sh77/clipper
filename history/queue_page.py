@@ -16,6 +16,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER_DIR = os.path.join(REPO, "watcher")
 sys.path.insert(0, WATCHER_DIR)
 import cutqueue  # noqa: E402
+import youtube as yt  # noqa: E402  (history/youtube.py: the YouTube upload queue)
 
 OPENSHORTS_API = os.environ.get("OPENSHORTS_API", "http://127.0.0.1:8510")
 STATUS_FILE = os.path.join(WATCHER_DIR, "status.json")
@@ -97,7 +98,7 @@ def status_bar():
     """One line for the top of every page."""
     running = in_openshorts()
     waiting = len(cutqueue.snapshot()["items"])
-    if not running and not waiting:
+    if not running and not waiting and not yt.queue():
         return '<div class="statusbar idle">Idle: nothing processing or waiting.</div>'
     parts = []
     for jid, st, note in running[:1]:
@@ -108,6 +109,9 @@ def status_bar():
     if extra > 0:
         parts.append(f"{extra} more inside OpenShorts")
     parts.append(f"{waiting} cut{'s' if waiting != 1 else ''} waiting")
+    ytq = len(yt.queue())
+    if ytq:
+        parts.append(f"{ytq} waiting for YouTube")
     return f'<div class="statusbar">{" · ".join(parts)} · <a href="/history/queue" target="_top">open queue →</a></div>'
 
 
@@ -157,6 +161,18 @@ def handle_post(form):
         if st["source_start"] is not None and st["source_end"] is not None and st["source_end"] <= st["source_start"] + 10:
             return "Trim end must be at least 10 s after trim start."
         return "Saved." if cutqueue.update_settings(qid, st) else "That cut is already processing."
+    if a in ("yt_up", "yt_down", "yt_top"):
+        yt.move_queued(form.get("key", ""), a[3:])
+        return ""
+    if a == "yt_remove":
+        yt.dequeue(form.get("key", ""))
+        return "Removed from the YouTube queue (the clip itself is kept)."
+    if a == "yt_retry":
+        if not yt.queue():
+            return "Nothing waiting for YouTube."
+        import threading
+        threading.Thread(target=yt.drain, daemon=True).start()
+        return "Trying the YouTube queue now; refresh in a minute to see what went up."
     if a == "discard":
         cutqueue.discard_when_done(form.get("job", ""))
         return "This job's clips will be thrown away when it finishes."
@@ -215,6 +231,33 @@ def render(msg, nav_html, nav_css):
 <form method="post"><input type="hidden" name="action" value="remove"><input type="hidden" name="id" value="{qid}">
 <button class="btn sm danger" onclick="return confirm('Delete this cut from the queue?')" title="Delete">✕</button></form></div>
 </div>""")
+    ytq = yt.queue()
+    yt_html = []
+    for i, it in enumerate(ytq, 1):
+        key = e(it["key"])
+        ver = "viral edit" if os.path.basename(it.get("path", "")).startswith("viral_") else "plain"
+        err = f'<div class="muted bad">last error: {e(str(it["last_error"])[:160])}</div>' if it.get("last_error") else ""
+
+        def ymv(action, label, title):
+            return (f'<form method="post"><input type="hidden" name="action" value="{action}"><input type="hidden" name="key" value="{key}">'
+                    f'<button class="btn sm" title="{title}">{label}</button></form>')
+        yt_html.append(f"""<div class="item ytq"><div class="pos">{i}</div>
+<div class="info"><b>{e(str(it.get("title", "")))}</b>
+<div class="muted">{e(str(it.get("label", "")))} · {ver} · queued {e(str(it.get("queued", "")))}</div>{err}</div>
+<div class="acts">{ymv("yt_top", "⤒", "Upload first")}{ymv("yt_up", "▲", "Move up")}{ymv("yt_down", "▼", "Move down")}
+<form method="post"><input type="hidden" name="action" value="yt_remove"><input type="hidden" name="key" value="{key}">
+<button class="btn sm danger" onclick="return confirm('Remove from the YouTube queue? The clip stays in Clip history.')" title="Remove">✕</button></form></div></div>""")
+    nt, st_ = yt.STATE.get("next_try"), yt.STATE
+    yt_info = []
+    if st_.get("running"):
+        yt_info.append("uploading now…")
+    elif nt and ytq:
+        yt_info.append(f"next automatic try in {max(0, int((nt - time.time()) // 60))} min")
+    if st_.get("last_try"):
+        yt_info.append(f"last try {_fmt_ago(st_['last_try'])}: {st_.get('last_result')}")
+    yt_bar = (f'<div class="sorts"><form method="post"><input type="hidden" name="action" value="yt_retry">'
+              f'<button class="btn sm primary">Try now</button></form><span class="muted">{e(" · ".join(yt_info))}</span></div>'
+              if ytq else "")
     sorts = "".join(f'<form method="post"><input type="hidden" name="action" value="sort"><input type="hidden" name="key" value="{k}">'
                     f'<button class="btn sm">{label}</button></form>'
                     for k, label in (("strength", "Strongest first"), ("newest", "Newest first"),
@@ -245,7 +288,8 @@ main{{max-width:1000px;margin:0 auto;padding:16px}}h2{{font-size:15px;margin:22p
 .grid label{{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:2px}}
 .grid input{{width:84px;font:inherit;font-size:14px;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:12px}}
-.sorts{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}
+.sorts{{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}}
+.item.ytq{{grid-template-columns:28px 1fr auto}}.bad{{color:var(--bad)}}
 @media (max-width:720px){{.item{{grid-template-columns:24px 1fr}}.pv{{grid-column:2}}.info{{grid-column:1 / -1}}.acts{{grid-column:1 / -1;justify-content:flex-start;max-width:none}}}}
 </style></head><body>
 <header><h1>Clip queue</h1>{nav_html}</header>{status_bar()}<main>
@@ -255,6 +299,10 @@ main{{max-width:1000px;margin:0 auto;padding:16px}}h2{{font-size:15px;margin:22p
 <h2>Waiting ({len(q["items"])})</h2>
 <div class="sorts"><span class="muted">Sort:</span>{sorts}</div><p class="muted small">Top of the list is processed next. One cut takes about 7-10 minutes.</p>
 {''.join(items_html) or '<p class="muted">No cuts waiting. Spikes and Clip now add them here.</p>'}
+<h2>Waiting for YouTube ({len(ytq)})</h2>
+<p class="muted small">Clips you pressed Upload on while YouTube's daily upload limit was reached. They go up in this order, automatically, as soon as YouTube allows.</p>
+{yt_bar}
+{''.join(yt_html) or '<p class="muted">Nothing waiting for YouTube.</p>'}
 </main><script>
 // refresh while nothing is being edited or played
 setInterval(()=>{{const busy=document.querySelector('details[open]')||document.activeElement.tagName==='INPUT';if(!busy)location.replace('/history/queue')}},15000)

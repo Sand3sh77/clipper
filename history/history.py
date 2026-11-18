@@ -529,6 +529,7 @@ QUEUE_RETRY_S = int(os.environ.get("YOUTUBE_QUEUE_RETRY_SECONDS", "1800"))
 def queue_worker():
     """Retry queued YouTube uploads until the channel's limit lets them through."""
     while True:
+        yt.STATE["next_try"] = time.time() + QUEUE_RETRY_S
         time.sleep(QUEUE_RETRY_S)
         if yt.queue() and yt.connected():
             try:
