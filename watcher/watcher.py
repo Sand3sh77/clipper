@@ -45,7 +45,11 @@ TERMINAL = {"completed", "failed", "error", "cancelled", "canceled", "not_found"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
 log = logging.getLogger("watcher")
 
+STREAMERS_FILE = os.path.join(HERE, "streamers.yaml")   # edited by the web Streamers page
+STATUS_FILE = os.path.join(HERE, "status.json")         # read by the web Streamers page
+
 disk_paused = False
+active = {}                   # slug -> Streamer currently being watched
 pending_jobs = set()          # OpenShorts job ids we submitted that are not finished
 cut_queue: asyncio.Queue = None
 
@@ -105,6 +109,10 @@ class Streamer:
         self.loud = collections.deque()                 # (t, rms dB)
         self.chat_since = None
         self.last_fire = 0.0
+        self.last_spike = None
+        self.title = None
+        self.viewers = None
+        self.tasks = []
         self.win = sp["window_seconds"]
 
     # ---- live status + recorder
@@ -113,6 +121,8 @@ class Streamer:
             try:
                 info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.slug}")
                 live = bool(info and info.get("livestream"))
+                ls = (info or {}).get("livestream") or {}
+                self.title, self.viewers = ls.get("session_title"), ls.get("viewer_count")
                 if info:
                     self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
                 if live != self.live:
@@ -274,6 +284,7 @@ class Streamer:
                 sig = {"chat_5s": count, "baseline_5s": round(base, 2), "ratio": round(count / base, 2),
                        "audio_db": a_now, "audio_baseline_db": a_base, "audio_spike": audio_up}
                 log.info("[%s] SPIKE %s", self.slug, sig)
+                self.last_spike = {"time": utc_now().isoformat(timespec="seconds"), **sig}
                 self.on_spike(now, sig)
 
     def audio_spike(self, now):
@@ -297,15 +308,25 @@ class Streamer:
         await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
         await cut_queue.put((self, t, sig))
 
-    # ---- buffer cleanup
-    async def cleanup_loop(self):
-        keep = CFG["record"]["keep_minutes"] * 60
-        while True:
-            for name in os.listdir(self.buf):
-                p = os.path.join(self.buf, name)
-                if name.endswith(".ts") and time.time() - os.path.getmtime(p) > keep:
-                    os.remove(p)
-            await asyncio.sleep(60)
+    def start(self):
+        self.tasks = [asyncio.create_task(self.live_loop()), asyncio.create_task(self.chat_loop()),
+                      asyncio.create_task(self.detect_loop())]
+
+    def stop(self, why):
+        self.stop_recorder(why)
+        for t in self.tasks:
+            t.cancel()
+        self.tasks = []
+
+    def snapshot(self):
+        now = time.time()
+        recording = bool(self.rec_proc and self.rec_proc.returncode is None)
+        return {"slug": self.slug, "credit": self.credit, "url": self.url, "live": self.live,
+                "title": self.title, "viewers": self.viewers, "recording": recording,
+                "chat_connected": self.chat_since is not None,
+                "chat_5s": len([t for t in self.msgs if t >= now - self.win]),
+                "audio_db": round(self.loud[-1][1], 1) if self.loud else None,
+                "last_spike": self.last_spike}
 
     def segments(self):
         segs = []
@@ -403,15 +424,91 @@ async def jobs_loop():
         await asyncio.sleep(20)
 
 
-async def disk_loop(streamers):
+def load_streamer_list():
+    """streamers.yaml (managed from the web page) wins over config.yaml's list."""
+    if os.path.exists(STREAMERS_FILE):
+        with open(STREAMERS_FILE) as f:
+            return (yaml.safe_load(f) or {}).get("streamers") or []
+    return CFG.get("streamers") or []
+
+
+def reconcile():
+    """Start watchers for newly enabled streamers, stop removed/disabled ones."""
+    want = {}
+    for s in load_streamer_list():
+        slug = str(s.get("slug") or "").strip().lower()
+        if slug and s.get("enabled", True):
+            want[slug] = s
+    for slug in list(active):
+        if slug not in want:
+            active.pop(slug).stop("disabled")
+            log.info("[%s] no longer watched", slug)
+    for slug, cfg in want.items():
+        if slug in active:
+            active[slug].credit = cfg.get("credit") or slug
+        else:
+            st = Streamer({**cfg, "slug": slug})
+            active[slug] = st
+            st.start()
+            log.info("[%s] now watched (credit @%s)", slug, st.credit)
+
+
+async def manage_loop():
+    last = None
+    while True:
+        try:
+            m = os.path.getmtime(STREAMERS_FILE) if os.path.exists(STREAMERS_FILE) else 0
+            if m != last:
+                last = m
+                reconcile()
+        except Exception as e:  # noqa: BLE001 - a bad edit must not kill the watcher
+            log.error("could not apply streamer list: %s", e)
+        await asyncio.sleep(5)
+
+
+async def status_loop():
+    while True:
+        try:
+            snap = {"updated": utc_now().isoformat(timespec="seconds"), "disk_free_gb": round(free_gb(), 1),
+                    "disk_paused": disk_paused, "pending_jobs": sorted(pending_jobs),
+                    "queued_cuts": cut_queue.qsize(), "streamers": {k: v.snapshot() for k, v in active.items()}}
+            tmp = STATUS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(snap, f)
+            os.replace(tmp, STATUS_FILE)
+        except Exception as e:  # noqa: BLE001
+            log.warning("status write failed: %s", e)
+        await asyncio.sleep(3)
+
+
+def sweep_buffers():
+    """Delete chunks older than keep_minutes for every streamer folder, including
+    ones that were disabled or removed (their own cleanup task is gone)."""
+    keep = CFG["record"]["keep_minutes"] * 60
+    root = CFG["paths"]["buffer_dir"]
+    for d in os.listdir(root):
+        path = os.path.join(root, d)
+        if not os.path.isdir(path):
+            continue
+        for name in os.listdir(path):
+            p = os.path.join(path, name)
+            if name.endswith(".ts") and time.time() - os.path.getmtime(p) > keep:
+                os.remove(p)
+
+
+async def disk_loop():
     global disk_paused
     d = CFG["disk"]
     while True:
+        try:
+            sweep_buffers()
+        except OSError as ex:
+            log.warning("buffer sweep failed: %s", ex)
         gb = free_gb()
         if not disk_paused and gb < d["pause_below_gb"]:
             disk_paused = True
             log.warning("free disk %.1f GB < %s GB: pausing recording and cuts", gb, d["pause_below_gb"])
-            for s in streamers:
+            for s in active.values():
                 s.stop_recorder("disk low")
         elif disk_paused and gb > d["resume_above_gb"]:
             disk_paused = False
@@ -423,11 +520,6 @@ async def main():
     global cut_queue
     cut_queue = asyncio.Queue()
     os.makedirs(CFG["paths"]["buffer_dir"], exist_ok=True)
-    streamers = [Streamer(s) for s in CFG.get("streamers", []) if s.get("enabled", True)]
-    if not streamers:
-        log.error("no enabled streamers in config.yaml")
-        return
-    log.info("watching: %s", ", ".join(s.slug for s in streamers))
     # Re-adopt jobs submitted in the last 2 h so the queue limit survives restarts;
     # jobs_loop drops the ones that already finished.
     try:
@@ -444,13 +536,11 @@ async def main():
     for sg in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sg, stop.set)
     tasks = [asyncio.create_task(cut_worker()), asyncio.create_task(jobs_loop()),
-             asyncio.create_task(disk_loop(streamers))]
-    for s in streamers:
-        tasks += [asyncio.create_task(s.live_loop()), asyncio.create_task(s.chat_loop()),
-                  asyncio.create_task(s.detect_loop()), asyncio.create_task(s.cleanup_loop())]
+             asyncio.create_task(disk_loop()), asyncio.create_task(manage_loop()),
+             asyncio.create_task(status_loop())]
     await stop.wait()
-    for s in streamers:
-        s.stop_recorder("shutdown")
+    for s in active.values():
+        s.stop("shutdown")
     for t in tasks:
         t.cancel()
 

@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I drops the script dir
+import streamers as sm  # noqa: E402
 import youtube as yt  # noqa: E402
 
 HOST = os.environ.get("HISTORY_HOST", "127.0.0.1")
@@ -130,7 +131,7 @@ def render(jobs, notes, msg=""):
 @media (prefers-color-scheme:dark){{:root{{--bg:#141414;--card:#1e1e1e;--fg:#ececea;--muted:#9a9a94;--line:#2e2e2e;--accent:#7aa7ff;--chip:#262a33}}}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
 header{{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}}
-header h1{{font-size:18px;margin:0}}header .sub{{color:var(--muted);font-size:13px}}header a{{margin-left:auto;color:var(--accent);text-decoration:none;font-size:14px}}
+header h1{{font-size:18px;margin:0}}header .sub{{color:var(--muted);font-size:13px}}
 main{{max-width:1100px;margin:0 auto;padding:16px}}
 .job{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin:0 0 16px}}
 .jh{{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}}.serial{{font-weight:700;font-size:20px;font-variant-numeric:tabular-nums}}
@@ -144,9 +145,10 @@ main{{max-width:1100px;margin:0 auto;padding:16px}}
 .empty{{color:var(--muted);text-align:center;padding:48px 0}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;white-space:pre-wrap}}
 form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
+{sm.NAV_CSS}
 </style></head><body>
 <header><h1>Clip history</h1><span class="sub">{len(jobs)} jobs · {total_clips} clips · kept {RETENTION_S // 86400} days</span>
-{ytbar}<a href="/">Open dashboard →</a></header><main>{flash}"""]
+{ytbar}{sm.nav("history")}</header><main>{flash}"""]
     if not jobs:
         out.append('<p class="empty">No jobs yet.</p>')
     for j in reversed(jobs):
@@ -224,6 +226,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:  # noqa: BLE001 - show the reason on the page
                 return self.back(f"YouTube connect failed: {ex}")
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
+        if u.path == "/history/streamers":
+            return self.send_html(sm.render(q.get("msg", "")))
+        if u.path == "/api/history":
+            return self.send_json(200, sm.api_history(load_jobs(), watcher_notes()))
+        if u.path == "/api/projects":
+            return self.send_json(200, sm.api_projects(load_jobs(), watcher_notes()))
         if u.path.rstrip("/") not in ("/history", ""):
             self.send_error(404)
             return
@@ -235,18 +243,44 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_html(self, html_text):
+        body = html_text.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        if urlparse(self.path).path != "/history/upload":
-            self.send_error(404)
-            return
-        # The browser re-sends the site password on cross-site form posts, so
-        # only accept posts that come from this site's own page.
+        path = urlparse(self.path).path
+        # The browser re-sends the site password on cross-site requests, so
+        # only accept ones that come from this site's own pages.
         src = urlparse(self.headers.get("Origin") or self.headers.get("Referer") or "")
         if not src.netloc or src.netloc != self.headers.get("Host"):
             self.send_error(403, "cross-site request refused")
             return
+        m = re.match(r"^/api/projects/([0-9a-f-]{36})/restore$", path)
+        if m:
+            code, obj = sm.api_restore(m.group(1), load_jobs(), watcher_notes())
+            return self.send_json(code, obj)
         n_len = int(self.headers.get("Content-Length") or 0)
         form = {k: v[0] for k, v in parse_qs(self.rfile.read(min(n_len, 4096)).decode()).items()}
+        if path == "/history/streamers":
+            msg = sm.handle_post(form)
+            return self.redirect("/history/streamers?" + urlencode({"msg": msg}))
+        if path != "/history/upload":
+            self.send_error(404)
+            return
         job_id, n = form.get("job", ""), form.get("n", "")
         if not JOB_RE.match(job_id) or not n.isdigit():
             return self.back("Bad upload request.")
