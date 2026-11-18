@@ -27,6 +27,9 @@ import seo  # noqa: E402
 import streamers as sm  # noqa: E402
 import youtube as yt  # noqa: E402
 
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "watcher"))
+import stack  # noqa: E402  (delete helpers)
+
 CUTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "watcher", "cuts")
 CUT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(mp4|jpg)$")
 
@@ -182,6 +185,7 @@ main{{max-width:1100px;margin:0 auto;padding:16px}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;white-space:pre-wrap}}
 form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
 .btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}.btn:disabled{{opacity:.6}}
+.btn.danger{{color:#d23b3b}}.proc{{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:var(--chip);font-size:14px}}.proc.bad{{color:#d23b3b}}
 {sm.NAV_CSS}{queue_page.STATUS_CSS}
 </style></head><body>
 <header><h1>Clip history</h1><span class="sub">{len(jobs)} jobs · {total_clips} clips · kept {RETENTION_S // 86400} days</span>
@@ -200,7 +204,17 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
         out.append(f"""<section class="job" id="job-{j['serial']}"><div class="jh">
 <span class="serial">#{j['serial']}</span><span class="meta">{fmt_t(j['created'])}</span>{who}{spike}
 <span class="chip">{e(status)}</span><span class="meta">{e(src)}</span>
-<button class="btn" data-job="{j['id']}" onclick="openEditor(this.dataset.job)">Open in editor</button></div>""")
+<button class="btn" data-job="{j['id']}" onclick="openEditor(this.dataset.job)">Open in editor</button>
+<form method="post" action="/history/delete" onsubmit="return confirm('Delete this whole project and all its clips?')">
+<input type="hidden" name="job" value="{j['id']}"><button class="btn danger">Delete project</button></form></div>""")
+        if not j["clips"]:
+            st = queue_page._os_status(j["id"])
+            if st and st.get("status") in ("processing", "queued"):
+                label = (f"⚙ {queue_page.stage_of(st)} · {queue_page._elapsed(st)}" if st.get("status") == "processing"
+                         else "waiting inside OpenShorts")
+                out.append(f'<p class="proc">{e(label)}. Clips appear here when it is done; the page refreshes itself.</p>')
+            elif st and st.get("status") in ("failed", "error"):
+                out.append(f'<p class="proc bad">Failed: {e(queue_page.failure_reason(st))}</p>')
         if j["clips"]:
             out.append('<div class="clips">')
             for n in sorted(j["clips"]):
@@ -235,11 +249,16 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
 <p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}{layout_note(j, n)}</p>
 {f'<p>Hook: {e(str(s["viral_hook_text"]))}</p>' if s.get("viral_hook_text") else ''}
 <div class="row"><button class="btn" data-desc="{e(desc)}" onclick="copyDesc(this)">Copy description</button>
-<a class="btn" href="{url}" download>Download</a>{viral_link(j, n)}{ytbtn}</div></div>""")
+<a class="btn" href="{url}" download>Download</a>{viral_link(j, n)}{ytbtn}
+<form method="post" action="/history/delete" onsubmit="return confirm('Delete this clip (all its versions)?')">
+<input type="hidden" name="job" value="{j['id']}"><input type="hidden" name="n" value="{n}">
+<button class="btn danger" title="Delete this clip">Delete clip</button></form></div></div>""")
             out.append("</div>")
         out.append("</section>")
     out.append("""</main><script>
 function openEditor(id){try{localStorage.setItem('openshorts_session',JSON.stringify({jobId:id,status:'processing',timestamp:Date.now()}));}catch(e){}location.href='/';}
+// refresh while something is processing, unless a video is playing
+if(document.querySelector('.proc:not(.bad)'))setInterval(()=>{if(![...document.querySelectorAll('video')].some(v=>!v.paused))location.reload()},20000);
 function copyDesc(b){navigator.clipboard.writeText(b.dataset.desc).then(()=>{const t=b.textContent;b.textContent='Copied';setTimeout(()=>b.textContent=t,1200)});}
 </script></body></html>""")
     return "".join(out)
@@ -448,6 +467,22 @@ class Handler(BaseHTTPRequestHandler):
             msg = queue_page.handle_post(form)
             anchor = f"#q-{form.get('id')}" if form.get("action") in ("up", "down", "edit") else ""
             return self.redirect("/history/queue" + (("?" + urlencode({"msg": msg})) if msg else "") + anchor)
+        if path == "/history/delete":
+            job_id, n = form.get("job", ""), form.get("n", "")
+            if not JOB_RE.match(job_id):
+                return self.back("Bad delete request.")
+            if n.isdigit():
+                removed = stack.delete_clip(job_id, int(n))
+                yt.dequeue(f"{job_id}/{n}")
+                return self.back(f"Deleted clip {n} ({removed} file(s)).", 200)
+            stack.delete_job(job_id)
+            for item in yt.queue():
+                if item["key"].startswith(job_id + "/"):
+                    yt.dequeue(item["key"])
+            return self.back("Deleted the project and all its clips.", 200)
+        if path == "/history/upload/cancel":
+            yt.dequeue(f"{form.get('job', '')}/{form.get('n', '')}")
+            return self.back("Removed from the YouTube queue.", 200)
         if path != "/history/upload":
             self.send_error(404)
             return
