@@ -35,7 +35,7 @@ TIMEOUT = int(os.environ.get("BRIDGE_TIMEOUT", "300"))
 BUDGET = os.environ.get("BRIDGE_MAX_BUDGET_USD", "0.50")
 SLOTS = threading.BoundedSemaphore(int(os.environ.get("BRIDGE_CONCURRENCY", "1")))
 CLAUDE = shutil.which("claude") or "claude"
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 12 * 1024 * 1024   # a few base64 JPEG frames
 
 
 def log(msg):
@@ -48,11 +48,33 @@ def flatten(content):
     return str(content or "")
 
 
+def image_blocks(msgs):
+    """OpenAI image_url parts (data: URLs only) -> Anthropic image blocks."""
+    blocks = []
+    for m in msgs:
+        c = m.get("content")
+        if m.get("role") == "system" or not isinstance(c, list):
+            continue
+        for p in c:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "image_url":
+                url = (p.get("image_url") or {}).get("url", "")
+                if not url.startswith("data:image/") or ";base64," not in url:
+                    raise ValueError("only data: image URLs are accepted")
+                media, data = url[5:].split(";base64,", 1)
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+            elif p.get("type") == "text":
+                blocks.append({"type": "text", "text": p.get("text", "")})
+    return blocks if any(b["type"] == "image" for b in blocks) else None
+
+
 def run_claude(body):
     msgs = body.get("messages") or []
     system = "\n\n".join(flatten(m.get("content")) for m in msgs if m.get("role") == "system")
     user = "\n\n".join(flatten(m.get("content")) for m in msgs if m.get("role") != "system")
-    if not user.strip():
+    images = image_blocks(msgs)
+    if not user.strip() and not images:
         raise ValueError("no user content")
     model = str(body.get("model") or "")
     if not model.startswith("claude-"):
@@ -65,14 +87,25 @@ def run_claude(body):
     schema = (fmt.get("json_schema") or {}).get("schema") if fmt.get("type") == "json_schema" else None
     if schema:
         cmd += ["--json-schema", json.dumps(schema)]
+    stdin = user
+    if images:
+        # Images need the stream-json protocol on both sides.
+        i = cmd.index("--output-format")
+        cmd[i + 1] = "stream-json"
+        cmd += ["--input-format", "stream-json", "--verbose"]
+        stdin = json.dumps({"type": "user", "message": {"role": "user", "content": images}}) + "\n"
     with tempfile.TemporaryDirectory(prefix="bridge-") as cwd:
         # Prompt goes via stdin: transcripts can be far longer than argv allows.
-        proc = subprocess.run(cmd, input=user, capture_output=True, text=True,
+        proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
                               timeout=TIMEOUT, cwd=cwd)
     try:
-        out = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"claude exit {proc.returncode}: {(proc.stderr or proc.stdout)[:300]}")
+        if images:
+            out = next(json.loads(l) for l in reversed(proc.stdout.splitlines())
+                       if l.startswith("{") and json.loads(l).get("type") == "result")
+        else:
+            out = json.loads(proc.stdout)
+    except (json.JSONDecodeError, StopIteration):
+        raise RuntimeError(f"claude exit {proc.returncode}: {(proc.stderr or proc.stdout)[-300:]}")
     if out.get("is_error"):
         raise RuntimeError(f"claude error: {str(out.get('result'))[:300]}")
     so = out.get("structured_output")
