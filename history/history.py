@@ -348,6 +348,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
         if u.path == "/history/streamers":
             return self.send_html(sm.render(q.get("msg", "")))
+        m = re.match(r"^/videos/([0-9a-f-]{36})/([A-Za-z0-9_.-]+\.mp4)$", u.path)
+        if m:
+            # Clip files are served here, not by OpenShorts: its file handler leaked
+            # descriptors (sockets + files of replaced videos) until it hit the limit.
+            p = os.path.join(OUTPUT_DIR, m.group(1), m.group(2))
+            if not JOB_RE.match(m.group(1)) or not os.path.isfile(p):
+                self.send_error(404)
+                return
+            return self.send_file(p, "video/mp4")
         if u.path == "/history/status.json":
             return self.send_json(200, queue_page.status_json())
         if u.path == "/history/queue":

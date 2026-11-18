@@ -20,6 +20,14 @@ services:
       - FFMPEG_THREADS=2
     cpus: 3
     mem_limit: 8g
+    # The default 1024 open files ran out (leaked sockets/files in the video
+    # handler); init reaps the healthcheck's curl processes, which piled up as
+    # zombies under uvicorn running as PID 1.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    init: true
   frontend:
     ports: !override
       - "127.0.0.1:8511:5173"
