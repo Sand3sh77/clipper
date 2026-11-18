@@ -51,6 +51,7 @@ STATUS_FILE = os.path.join(HERE, "status.json")         # read by the web Stream
 disk_paused = False
 active = {}                   # slug -> Streamer currently being watched
 pending_jobs = set()          # OpenShorts job ids we submitted that are not finished
+scheduled_cuts = 0            # spikes waiting out after_seconds before they are cut
 cut_queue: asyncio.Queue = None
 
 
@@ -306,15 +307,21 @@ class Streamer:
         if disk_paused:
             log.warning("[%s] spike skipped: disk below %s GB", self.slug, CFG["disk"]["pause_below_gb"])
             return
-        if len(pending_jobs) + cut_queue.qsize() >= CFG["cut"]["max_queued_jobs"]:
-            log.warning("[%s] spike skipped: %d jobs already queued", self.slug, len(pending_jobs) + cut_queue.qsize())
+        busy = len(pending_jobs) + cut_queue.qsize() + scheduled_cuts
+        if busy >= CFG["cut"]["max_queued_jobs"]:
+            log.warning("[%s] spike skipped: %d jobs already queued", self.slug, busy)
             return
         self.last_cut_t = t
         asyncio.create_task(self._schedule_cut(t, sig))
 
     async def _schedule_cut(self, t, sig):
-        await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
-        await cut_queue.put((self, t, sig))
+        global scheduled_cuts
+        scheduled_cuts += 1
+        try:
+            await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
+            await cut_queue.put((self, t, sig))
+        finally:
+            scheduled_cuts -= 1
 
     def start(self):
         self.tasks = [asyncio.create_task(self.live_loop()), asyncio.create_task(self.chat_loop()),
