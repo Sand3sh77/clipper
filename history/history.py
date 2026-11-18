@@ -75,17 +75,22 @@ def load_jobs():
         # clip number -> file: stacked (gameplay over facecam) > captioned > raw
         clips = {}
         clips_rank = {}
+        virals = {}
         for f in files:
             m = CLIP_RE.search(f)
             if not m:
                 continue
             n = int(m.group(1))
+            if f.startswith("viral_"):          # offered next to the clip, never instead of it
+                virals[n] = f
+                continue
             rank = 2 if f.startswith("stacked_") else 1 if f.startswith("subtitled_") else 0
             if n not in clips or rank > clips_rank[n]:
                 clips[n], clips_rank[n] = f, rank
         created = min((os.path.getmtime(os.path.join(path, f)) for f in files), default=os.path.getmtime(path))
         jobs.append({"id": name, "created": created, "updated": os.path.getmtime(path),
-                     "meta": meta, "clips": clips, "stacked": _stacked_report(path)})
+                     "meta": meta, "clips": clips, "viral": virals,
+                     "stacked": _stacked_report(path)})
     jobs.sort(key=lambda j: j["created"])
     for i, j in enumerate(jobs, 1):
         j["serial"] = i
@@ -122,6 +127,13 @@ def fmt_s(s):
     except (TypeError, ValueError):
         return "?"
     return f"{int(s // 60)}:{int(s % 60):02d}"
+
+
+def viral_link(j, n):
+    f = j.get("viral", {}).get(n)
+    if not f:
+        return ""
+    return f'<a class="btn" href="/videos/{j["id"]}/{quote(f)}" target="_blank" rel="noopener">▶ Viral edit</a>'
 
 
 def layout_note(j, n):
@@ -204,7 +216,7 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
 <p>{fmt_s(s.get('start'))}–{fmt_s(s.get('end'))}{f' · score {e(str(score))}' if score is not None else ''}{layout_note(j, n)}</p>
 {f'<p>Hook: {e(str(s["viral_hook_text"]))}</p>' if s.get("viral_hook_text") else ''}
 <div class="row"><button class="btn" data-desc="{e(desc)}" onclick="copyDesc(this)">Copy description</button>
-<a class="btn" href="{url}" download>Download</a>{ytbtn}</div></div>""")
+<a class="btn" href="{url}" download>Download</a>{viral_link(j, n)}{ytbtn}</div></div>""")
             out.append("</div>")
         out.append("</section>")
     out.append("""</main><script>
@@ -219,7 +231,12 @@ def render_yt_form(j, n, note, refresh=False):
     streamer = str(note.get("credit") or note.get("streamer") or "streamer")
     m = seo.generate(f"{j['id']}/{n}", j["meta"], s, streamer, note.get("channel_url"), refresh=refresh)
     url = f"/videos/{j['id']}/{quote(j['clips'][n])}"
+    vfile = j.get("viral", {}).get(n)
+    vurl = f"/videos/{j['id']}/{quote(vfile)}" if vfile else None
     connected = yt.connected()
+    choice = "" if not vurl else f"""<label>Version</label>
+<div class="ver"><label><input type="radio" name="version" value="viral" checked onchange="pv.src='{vurl}'"> Viral edit (hook, zooms, sound effects)</label>
+<label><input type="radio" name="version" value="plain" onchange="pv.src='{url}'"> Plain</label></div>"""
     src = "written by Claude" if m.get("source") == "claude" else "template (Claude unavailable)"
     q = urlencode({"job": j["id"], "n": n})
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -239,12 +256,15 @@ textarea{{min-height:190px;resize:vertical}}.muted{{color:var(--muted);font-size
 .btn{{border:1px solid var(--line);background:transparent;color:var(--accent);border-radius:7px;padding:7px 14px;font:inherit;font-size:14px;cursor:pointer;text-decoration:none;display:inline-block}}
 .btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}.btn:disabled{{opacity:.5;cursor:not-allowed}}
 .row{{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;align-items:center}}
+.ver label{{display:block;text-transform:none;letter-spacing:0;font-size:14px;color:var(--fg);font-weight:400;margin:4px 0}}
+.ver input{{width:auto;margin-right:6px}}
 </style></head><body>
 <header><h1>YouTube post · #{j['serial']} clip {n}</h1>{sm.nav("history")}</header>
-<main><div><video src="{url}" controls playsinline preload="metadata"></video>
+<main><div><video id="pv" src="{vurl or url}" controls playsinline preload="metadata"></video>
 <p class="muted">@{e(streamer)} · audio language: {e(str(m.get("audio_language") or "?"))} · copy {e(src)}</p></div>
 <form method="post" action="/history/upload" onsubmit="const b=this.querySelector('button[type=submit]');b.disabled=true;b.textContent='Uploading…'">
 <input type="hidden" name="job" value="{j['id']}"><input type="hidden" name="n" value="{n}">
+{choice}
 <label for="t">Title <span id="tc"></span></label>
 <input id="t" name="title" maxlength="100" value="{e(m['title'])}" oninput="tc.textContent=this.value.length+'/100'">
 <label for="d">Description</label>
@@ -371,6 +391,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("That clip no longer exists.")
         note = watcher_notes().get(job_id, {})
         path, s, _, _ = clip_info(j, int(n), note)
+        if form.get("version") == "viral" and j.get("viral", {}).get(int(n)):
+            path = os.path.join(OUTPUT_DIR, job_id, j["viral"][int(n)])
         streamer = str(note.get("credit") or note.get("streamer") or "streamer")
         gen = seo.generate(f"{job_id}/{n}", j["meta"], s, streamer, note.get("channel_url"))
         title = (form.get("title") or gen["title"]).strip()[:100]
