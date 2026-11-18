@@ -21,6 +21,8 @@ YT_DIR = os.environ.get("YOUTUBE_DIR", os.path.join(REPO, "youtube"))
 CLIENT_FILE = os.path.join(YT_DIR, "client_secret.json")
 TOKEN_FILE = os.path.join(YT_DIR, "token.json")
 UPLOADS_FILE = os.path.join(YT_DIR, "uploads.json")
+QUEUE_FILE = os.path.join(YT_DIR, "queue.json")
+LIMIT_REASONS = ("uploadLimitExceeded", "quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded")
 # Must match the OAuth client's authorized redirect URI, e.g.
 # https://clips.example.com/history/oauth/callback
 REDIRECT_URI = os.environ.get("YOUTUBE_REDIRECT_URI", "")
@@ -106,6 +108,61 @@ def uploads():
         return {}
 
 
+class LimitReached(RuntimeError):
+    """YouTube refused because of the channel's upload cap or the API quota."""
+
+
+def queue():
+    try:
+        with open(QUEUE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def _save_queue(items):
+    _write_private(QUEUE_FILE, items)
+
+
+def enqueue(item):
+    with _lock:
+        items = [q for q in queue() if q["key"] != item["key"]]
+        items.append({**item, "queued": time.strftime("%Y-%m-%d %H:%M:%S")})
+        _save_queue(items)
+
+
+def dequeue(key):
+    with _lock:
+        _save_queue([q for q in queue() if q["key"] != key])
+
+
+def drain():
+    """Upload queued clips in order; stop at the first limit error. Returns (done, left, last_error)."""
+    done, err = 0, None
+    for item in list(queue()):
+        if item["key"] in uploads() or not os.path.exists(item["path"]):
+            dequeue(item["key"])
+            continue
+        try:
+            upload(item["key"], item["path"], item["title"], item["description"], item["tags"],
+                   audio_lang=item.get("audio_lang"))
+        except LimitReached as e:
+            err = str(e)
+            break
+        except Exception as e:  # noqa: BLE001 - keep the item; record why it failed
+            err = str(e)
+            with _lock:
+                items = queue()
+                for q in items:
+                    if q["key"] == item["key"]:
+                        q["last_error"] = err[:300]
+                _save_queue(items)
+            continue
+        dequeue(item["key"])
+        done += 1
+    return done, len(queue()), err
+
+
 def _clean_title(t):
     t = " ".join(str(t).replace("<", "").replace(">", "").split())
     return (t[:97] + "...") if len(t) > 100 else (t or "Clip")
@@ -144,7 +201,10 @@ def upload(key, path, title, description, tags, audio_lang=None):
                 with urllib.request.urlopen(put, timeout=900) as r:
                     video = json.load(r)
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"YouTube {e.code}: {e.read()[:400].decode(errors='replace')}")
+            body = e.read()[:600].decode(errors="replace")
+            if any(r in body for r in LIMIT_REASONS):
+                raise LimitReached(f"YouTube limit reached ({e.code})")
+            raise RuntimeError(f"YouTube {e.code}: {body[:400]}")
         rec = uploads()
         rec[key] = {"video_id": video["id"], "uploaded": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "privacy": PRIVACY}

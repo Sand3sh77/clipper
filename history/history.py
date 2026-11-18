@@ -205,7 +205,12 @@ form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
                 url = f"/videos/{j['id']}/{quote(f)}"
                 score = s.get("predicted_score")
                 key = f"{j['id']}/{n}"
-                if key in done:
+                queued = {q["key"]: q for q in yt.queue()}
+                if key in queued:
+                    ytbtn = (f'<span class="chip">⏳ Queued for YouTube</span>'
+                             f'<form method="post" action="/history/upload/cancel"><input type="hidden" name="job" value="{j["id"]}">'
+                             f'<input type="hidden" name="n" value="{n}"><button class="btn">Cancel</button></form>')
+                elif key in done:
                     vid = e(done[key]["video_id"])
                     ytbtn = (f'<a class="btn ok" href="https://studio.youtube.com/video/{vid}/edit" target="_blank" '
                              f'rel="noopener">✓ On YouTube ({e(done[key].get("privacy", "private"))}) — open in Studio</a>')
@@ -301,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def back(self, msg, code=400):
         if "application/json" in (self.headers.get("Accept") or ""):
-            return self.send_json(code, {"ok": code == 200, "message": msg})
+            return self.send_json(code, {"ok": code == 200, "queued": code == 202, "message": msg})
         self.redirect("/history?" + urlencode({"msg": msg}))
 
     def do_GET(self):
@@ -392,6 +397,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/history/streamers":
             msg = sm.handle_post(form)
             return self.redirect("/history/streamers?" + urlencode({"msg": msg}))
+        if path == "/history/upload/cancel":
+            yt.dequeue(f"{form.get('job', '')}/{form.get('n', '')}")
+            return self.back("Removed from the YouTube queue.", 200)
         if path != "/history/upload":
             self.send_error(404)
             return
@@ -414,8 +422,15 @@ class Handler(BaseHTTPRequestHandler):
             if credit.lower() not in desc.lower():         # clipping programs require the credit
                 desc = f"{desc}\n\n{credit}" + (f" (live on Kick: {note['channel_url']})" if note.get("channel_url") else "")
         tags = [t.strip() for t in (form.get("tags") or ", ".join(gen["tags"])).split(",") if t.strip()]
+        key = f"{job_id}/{n}"
         try:
-            vid = yt.upload(f"{job_id}/{n}", path, title, desc[:4900], tags, audio_lang=gen.get("audio_language"))
+            vid = yt.upload(key, path, title, desc[:4900], tags, audio_lang=gen.get("audio_language"))
+        except yt.LimitReached:
+            yt.enqueue({"key": key, "path": path, "title": title, "description": desc[:4900], "tags": tags,
+                        "audio_lang": gen.get("audio_language"), "label": f"#{j['serial']} clip {n}"})
+            return self.back(f"YouTube's upload limit is reached for now, so #{j['serial']} clip {n} is queued. "
+                             f"It uploads automatically (retried every {QUEUE_RETRY_S // 60} min) as soon as "
+                             f"YouTube allows; {len(yt.queue())} clip(s) waiting.", 202)
         except Exception as ex:  # noqa: BLE001 - show the reason on the page
             return self.back(f"Upload failed for #{j['serial']} clip {n}: {ex}")
         msg = f"Uploaded #{j['serial']} clip {n} as private: https://youtu.be/{vid}"
@@ -425,5 +440,22 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect("/history?" + urlencode({"msg": msg}) + f"#job-{j['serial']}")
 
 
+QUEUE_RETRY_S = int(os.environ.get("YOUTUBE_QUEUE_RETRY_SECONDS", "1800"))
+
+
+def queue_worker():
+    """Retry queued YouTube uploads until the channel's limit lets them through."""
+    while True:
+        time.sleep(QUEUE_RETRY_S)
+        if yt.queue() and yt.connected():
+            try:
+                done, left, err = yt.drain()
+                print(f"youtube queue: uploaded {done}, {left} left" + (f" ({err})" if err else ""), flush=True)
+            except Exception as ex:  # noqa: BLE001 - try again next round
+                print(f"youtube queue error: {ex}", flush=True)
+
+
 if __name__ == "__main__":
+    import threading
+    threading.Thread(target=queue_worker, daemon=True).start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
