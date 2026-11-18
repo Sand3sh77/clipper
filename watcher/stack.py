@@ -236,7 +236,10 @@ if __name__ == "__main__":
         jobs = sys.argv[2:] or sorted(os.path.basename(os.path.dirname(p))
                                       for p in glob.glob(os.path.join(OUTPUT_DIR, "*", "stacked.json")))
         for jid in jobs:
-            print(jid[:8], recaption_job(jid), "file(s) re-rendered", flush=True)
+            try:
+                print(jid[:8], recaption_job(jid), "file(s) re-rendered", flush=True)
+            except Exception as ex:  # noqa: BLE001 - e.g. the project was deleted meanwhile
+                print(jid[:8], "skipped:", str(ex).splitlines()[0][:120], flush=True)
         sys.exit(0)
     if len(sys.argv) < 3 or sys.argv[1] not in ("detect", "render"):
         sys.exit(__doc__)
