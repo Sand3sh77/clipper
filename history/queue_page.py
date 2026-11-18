@@ -114,6 +114,17 @@ def in_openshorts():
     return out
 
 
+def stacking_now():
+    """[(job_id, note)] being given the webcam layout + viral edit by the watcher."""
+    try:
+        with open(STATUS_FILE) as f:
+            ids = json.load(f).get("stacking") or []
+    except (FileNotFoundError, json.JSONDecodeError):
+        ids = []
+    notes = _job_notes()
+    return [(j, notes.get(j, {})) for j in ids]
+
+
 def _elapsed(st):
     times = (st or {}).get("log_times") or []
     if not times:
@@ -126,15 +137,18 @@ def _elapsed(st):
 def status_bar():
     """One line for the top of every page."""
     running = in_openshorts()
+    finishing = stacking_now()
     waiting = len(cutqueue.snapshot()["items"])
-    if not running and not waiting and not yt.queue():
+    if not running and not finishing and not waiting and not yt.queue():
         return '<div class="statusbar idle">Idle: nothing processing or waiting.</div>'
     parts = []
     for jid, st, note in running[:1]:
         if st.get("status") == "processing":
             parts.append(f'⚙ Processing <b>@{e(str(note.get("credit") or note.get("streamer") or "?"))}</b> '
                          f'({e(stage_of(st))}, {e(_elapsed(st))})')
-    extra = len(running) - (1 if parts else 0)
+    for jid, note in finishing[:1]:
+        parts.append(f'🎬 Adding webcam layout + viral edit for <b>@{e(str(note.get("credit") or note.get("streamer") or "?"))}</b>')
+    extra = len(running) - (1 if any("Processing" in p for p in parts) else 0)
     if extra > 0:
         parts.append(f"{extra} more inside OpenShorts")
     parts.append(f"{waiting} cut{'s' if waiting != 1 else ''} waiting")
@@ -239,6 +253,10 @@ def render(msg, nav_html, nav_css):
     running = in_openshorts()
     discard = set(q.get("discard") or [])
     run_html = []
+    for jid, note in stacking_now():
+        run_html.append(f'<div class="item run"><div><b>@{e(str(note.get("credit") or note.get("streamer") or "?"))}</b> · spike '
+                        f'{e(str(note.get("spike_time", "")))}<div class="muted">🎬 OpenShorts is done; finding the webcam, '
+                        f'rendering gameplay-over-webcam and the viral edit. The next cut starts after this.</div></div></div>')
     for jid, st, note in running:
         who = e(str(note.get("credit") or note.get("streamer") or "?"))
         if st.get("status") == "processing":
@@ -349,7 +367,8 @@ main{{max-width:1000px;margin:0 auto;padding:16px}}h2{{font-size:15px;margin:22p
 </style></head><body>
 <header><h1>Clip queue</h1>{nav_html}</header>{status_bar()}<main>
 {f'<div class="flash">{e(msg)}</div>' if msg else ''}
-<h2>Processing ({len(running)})</h2>
+<h2>Processing ({len(running) + len(stacking_now())})</h2>
+<p class="muted small">One clip at a time: OpenShorts picks the moments, then the webcam layout and viral edit are made, and only then does the next cut start.</p>
 {''.join(run_html) or '<p class="muted">Nothing processing.</p>'}
 <h2>Waiting ({len(q["items"])})</h2>
 <div class="sorts"><span class="muted">Sort:</span>{sorts}</div><p class="muted small">Top of the list is processed next. One cut takes about 7-10 minutes.</p>

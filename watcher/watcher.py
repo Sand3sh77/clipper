@@ -487,11 +487,20 @@ async def cut_worker():
 
 
 def openshorts_busy():
-    """True while one of our jobs is queued or processing inside OpenShorts."""
+    """True while a clip is not completely finished: one of our jobs is queued or
+    processing inside OpenShorts, or a finished one is still being stacked /
+    viral-edited. Only then is the next cut sent, so clips are done one by one."""
+    if stacking:
+        return True
     for jid in list(pending_jobs):
-        st, body = os_api("GET", f"/api/status/{jid}")
+        try:
+            st, body = os_api("GET", f"/api/status/{jid}")
+        except Exception:  # noqa: BLE001 - can't tell: wait rather than pile on
+            return True
         if st == 200 and str(body.get("status")) in ("queued", "processing", "pending", "running"):
             return True
+        if st == 200 and str(body.get("status")) == "completed" and jid not in finished_jobs:
+            return True          # finished, but the job loop has not stacked it yet
     return False
 
 
@@ -532,17 +541,24 @@ async def submit_loop():
 _stack_lock = None
 
 
+stacking = set()          # finished jobs whose webcam layout / viral edit is not done yet
+
+
 async def stack_job(jid):
-    """Gameplay-on-top / facecam-below render of a finished job, one at a time."""
+    """Gameplay-on-top / facecam-below render of a finished job, one at a time.
+    While any job is in `stacking`, no new cut is sent to OpenShorts."""
     global _stack_lock
     _stack_lock = _stack_lock or asyncio.Lock()
-    async with _stack_lock:
-        try:
+    stacking.add(jid)
+    try:
+        async with _stack_lock:
             rep = await asyncio.to_thread(stack.render_job, jid)
             ok = sum(1 for r in rep.values() if r.get("stacked")) if isinstance(rep, dict) else 0
-            log.info("job %s stacked %d/%d clips", jid, ok, len(rep or {}))
-        except Exception as e:  # noqa: BLE001 - OpenShorts' own render is still there
-            log.error("job %s stacking failed: %s", jid, e)
+            log.info("job %s stacked %d/%d clips (webcam layout + viral edit done)", jid, ok, len(rep or {}))
+    except Exception as e:  # noqa: BLE001 - OpenShorts' own render is still there
+        log.error("job %s stacking failed: %s", jid, e)
+    finally:
+        stacking.discard(jid)
 
 
 finished_jobs = set()
@@ -566,11 +582,39 @@ def adopt_recent_jobs(hours=2):
         pass
 
 
+def adopt_unstacked(hours=24):
+    """Finished watcher jobs that never got their webcam layout (e.g. the job
+    loop was down) are taken back so they are stacked before anything new."""
+    cutoff = utc_now() - dt.timedelta(hours=hours)
+    try:
+        with open(CFG["paths"]["jobs_log"]) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    jid = r["job_id"]
+                    if dt.datetime.fromisoformat(r["submitted"]) <= cutoff:
+                        continue
+                except (ValueError, KeyError):
+                    continue
+                d = os.path.join(stack.OUTPUT_DIR, jid)
+                if (os.path.isdir(d) and not os.path.exists(os.path.join(d, "stacked.json"))
+                        and any("_clip_" in n for n in os.listdir(d))):
+                    finished_jobs.discard(jid)
+                    pending_jobs.add(jid)
+    except FileNotFoundError:
+        pass
+
+
 async def jobs_loop():
+    adopt_unstacked()
     while True:
         adopt_recent_jobs()
         for jid in list(pending_jobs):
-            st, body = await asyncio.to_thread(os_api, "GET", f"/api/status/{jid}")
+            try:
+                st, body = await asyncio.to_thread(os_api, "GET", f"/api/status/{jid}")
+            except Exception as e:  # noqa: BLE001 - OpenShorts busy or restarting: ask again next round
+                log.warning("status of job %s unavailable: %s", jid, str(e)[:120])
+                continue
             status = "not_found" if st == 404 else str(body.get("status", ""))
             if status in TERMINAL:
                 pending_jobs.discard(jid)
@@ -582,6 +626,7 @@ async def jobs_loop():
                 n = len((body.get("result") or {}).get("clips") or [])
                 log.info("job %s %s (%d clips)", jid, status, n)
                 if status == "completed" and n:
+                    stacking.add(jid)                  # counts as busy right away
                     asyncio.create_task(stack_job(jid))
         await asyncio.sleep(20)
 
@@ -633,6 +678,7 @@ async def status_loop():
         try:
             snap = {"updated": utc_now().isoformat(timespec="seconds"), "disk_free_gb": round(free_gb(), 1),
                     "disk_paused": disk_paused, "pending_jobs": sorted(pending_jobs),
+                    "stacking": sorted(stacking),
                     "queued_cuts": cut_queue.qsize(), "streamers": {k: v.snapshot() for k, v in active.items()}}
             tmp = STATUS_FILE + ".tmp"
             with open(tmp, "w") as f:
@@ -678,6 +724,20 @@ async def disk_loop():
         await asyncio.sleep(30)
 
 
+async def supervise(loop_fn):
+    """Run a background loop forever: an unexpected error is logged and the loop
+    restarted, instead of the task dying silently while the rest keeps going."""
+    while True:
+        try:
+            await loop_fn()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("%s crashed; restarting it in 10 s", loop_fn.__name__)
+            await asyncio.sleep(10)
+
+
 async def main():
     global cut_queue
     cut_queue = asyncio.Queue()
@@ -689,9 +749,8 @@ async def main():
     stop = asyncio.Event()
     for sg in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sg, stop.set)
-    tasks = [asyncio.create_task(cut_worker()), asyncio.create_task(jobs_loop()),
-             asyncio.create_task(disk_loop()), asyncio.create_task(manage_loop()),
-             asyncio.create_task(status_loop()), asyncio.create_task(submit_loop())]
+    tasks = [asyncio.create_task(supervise(f)) for f in
+             (cut_worker, jobs_loop, disk_loop, manage_loop, status_loop, submit_loop)]
     await stop.wait()
     for s in active.values():
         s.stop("shutdown")
