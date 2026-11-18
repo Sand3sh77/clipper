@@ -243,7 +243,8 @@ def render(msg=""):
                    f'<img class="cam" src="/history/facecam/{e(slug)}.jpg?t={e(str(cam.get("detected_at", "")))}" '
                    f'alt="Detected webcam box for {e(slug)}"></a><div class="muted small">webcam box · {e(fmt_ago(cam.get("detected_at")))}</div>'
                    if cam.get("has_facecam") and facecam_jpeg(slug) else
-                   '<div class="muted small">webcam: found on the first clip</div>')
+                   ('<div class="muted small">no webcam on stream: clips use the center crop</div>' if cam.get("no_webcam")
+                    else '<div class="muted small">webcam: checking (about 2 min after going live)</div>'))
         title = f'<div class="muted small">{e(str(st.get("title") or ""))}{" · " + str(st["viewers"]) + " viewers" if st.get("viewers") else ""}</div>' if st.get("live") else ""
         sp = st.get("last_spike")
         spike = (f'{fmt_ago(sp["time"])} · {sp.get("ratio")}×' + (" + audio" if sp.get("audio_spike") else "")) if sp else "—"

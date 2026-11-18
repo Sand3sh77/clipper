@@ -45,11 +45,24 @@ def save_facecam(slug, entry):
 
 
 def detect_for(slug, video):
+    """Streamer-level check on live footage. A miss (camera off for a moment)
+    keeps the last good box so clips can still be matched against it."""
     os.makedirs(PREVIEW_DIR, exist_ok=True)
-    res = layout.detect_facecam(video, os.path.join(PREVIEW_DIR, f"{slug}.jpg"))
-    res["detected_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    save_facecam(slug, res)
-    return res
+    prev = load_facecams().get(slug) or {}
+    preview = os.path.join(PREVIEW_DIR, f"{slug}.jpg")
+    res = layout.detect_facecam(video, preview + ".new.jpg")
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if res.get("has_facecam"):
+        os.replace(preview + ".new.jpg", preview)
+        entry = {**res, "detected_at": now, "checked_at": now}
+    else:
+        entry = {**prev, "has_facecam": bool(prev.get("box")), "checked_at": now,
+                 "last_check": f"no live webcam ({res.get('votes')})"}
+        if not prev.get("box"):
+            entry.update({"has_facecam": False, "box": None, "no_webcam": True})
+    entry.pop("yes_boxes", None)
+    save_facecam(slug, entry)
+    return entry
 
 
 def streamer_of(job_id):
@@ -108,10 +121,14 @@ def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
         if preview:
             os.makedirs(PREVIEW_DIR, exist_ok=True)
         cam = layout.detect_facecam(src, preview + ".new.jpg" if preview else None, start, end)
+        prior = (load_facecams().get(slug) or {}).get("box") if slug else None
+        if not cam.get("has_facecam") and prior and any(layout.iou(prior, b) >= 0.5 for b in cam.get("yes_boxes", [])):
+            # Only one frame agreed, but it is where this streamer's webcam always is.
+            cam = {"has_facecam": True, "box": prior, "votes": cam["votes"] + " + streamer box"}
         if not cam.get("has_facecam"):
             report[n] = {"stacked": False, "reason": f"no live facecam in this clip ({cam.get('votes')})"}
             continue
-        if slug:  # remember the latest good box + preview for the Streamers page
+        if slug and os.path.exists(preview + ".new.jpg"):  # latest good box + preview for the Streamers page
             os.replace(preview + ".new.jpg", preview)
             save_facecam(slug, {**cam, "detected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                 "from_job": job_id})

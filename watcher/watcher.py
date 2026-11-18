@@ -347,7 +347,22 @@ class Streamer:
 
     def start(self):
         self.tasks = [asyncio.create_task(self.live_loop()), asyncio.create_task(self.chat_loop()),
-                      asyncio.create_task(self.detect_loop())]
+                      asyncio.create_task(self.detect_loop()), asyncio.create_task(self.facecam_loop())]
+
+    async def facecam_loop(self):
+        """Find this streamer's webcam on live footage soon after they go live, then
+        every 20 min, so every streamer has a box (or "no webcam") before any clip."""
+        while True:
+            await asyncio.sleep(90)
+            chunks = self.segments()
+            if self.live and len(chunks) >= 2:
+                try:
+                    r = await asyncio.to_thread(stack.detect_for, self.slug, chunks[-2][1])
+                    log.info("[%s] webcam check: %s", self.slug,
+                             f"box {r.get('box')}" if r.get("has_facecam") else r.get("last_check", "none"))
+                except Exception as e:  # noqa: BLE001 - try again next round
+                    log.warning("[%s] webcam check failed: %s", self.slug, e)
+                await asyncio.sleep(20 * 60 - 90)
 
     def stop(self, why):
         self.stop_recorder(why)

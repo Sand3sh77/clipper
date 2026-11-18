@@ -104,8 +104,9 @@ def detect_facecam(video, preview_path=None, start=None, end=None):
             except Exception:  # noqa: BLE001 - a failed frame is just a missing vote
                 continue
     yes = [a for a in answers if a.get("has_facecam") and a.get("w", 0) > 0 and a.get("h", 0) > 0]
+    yes_boxes = [[a["x"] / w, a["y"] / h, a["w"] / w, a["h"] / h] for a in yes]
     if len(yes) < 2:
-        return {"has_facecam": False, "box": None, "votes": f"{len(yes)}/{len(answers)}"}
+        return {"has_facecam": False, "box": None, "votes": f"{len(yes)}/{len(answers)}", "yes_boxes": yes_boxes}
     x, y = statistics.median(a["x"] for a in yes), statistics.median(a["y"] for a in yes)
     bw, bh = statistics.median(a["w"] for a in yes), statistics.median(a["h"] for a in yes)
     # Sanity: a webcam overlay is neither a speck nor most of the screen.
@@ -125,6 +126,15 @@ def detect_facecam(video, preview_path=None, start=None, end=None):
 
 
 # ---------------------------------------------------------------- geometry
+def iou(a, b):
+    """Overlap of two [x, y, w, h] boxes (same units), 0..1."""
+    ix = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
 def _even(v):
     v = int(round(v))
     return v - v % 2
