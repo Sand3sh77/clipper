@@ -1,16 +1,37 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Loader2, Download, Film, FolderOpen } from 'lucide-react';
+import { Loader2, Download, Film, FolderOpen, Youtube } from 'lucide-react';
 import { apiJson } from '../lib/api';
 
 // The signed-in user's saved video library (stored in R2). Private, signed links.
 // Videos are grouped by project (job); re-openable projects get a "reopen"
 // action that restores the whole job for further editing in the Clip Generator.
-export default function HistoryTab({ onReopenProject }) {
+export default function HistoryTab({ onReopenProject, selfHosted = false }) {
   const [videos, setVideos] = useState(null);
   const [projects, setProjects] = useState({});
   const [reopening, setReopening] = useState(null);
   const [reopenError, setReopenError] = useState('');
   const [error, setError] = useState('');
+  // Self-hosted: one-click YouTube upload through the history service.
+  const [ytBusy, setYtBusy] = useState(null);
+  const [ytDone, setYtDone] = useState({});
+  const [ytMsg, setYtMsg] = useState('');
+
+  const uploadToYouTube = async (v) => {
+    if (ytBusy) return;
+    setYtBusy(v.id);
+    setYtMsg('');
+    try {
+      const body = new URLSearchParams({ job: v.job_id, n: String(v.clip_n), version: v.has_viral ? 'viral' : 'plain' });
+      const res = await fetch('/history/upload', { method: 'POST', headers: { Accept: 'application/json' }, body });
+      const d = await res.json();
+      if (d.ok) setYtDone((m) => ({ ...m, [v.id]: d.video_id }));
+      setYtMsg(d.message || (d.ok ? 'Uploaded.' : 'Upload failed.'));
+    } catch (e) {
+      setYtMsg('Upload failed: ' + e.message);
+    } finally {
+      setYtBusy(null);
+    }
+  };
 
   useEffect(() => {
     apiJson('/api/history')
@@ -56,14 +77,22 @@ export default function HistoryTab({ onReopenProject }) {
 
   return (
     <div className="h-full overflow-y-auto p-8 max-w-5xl mx-auto animate-fade">
-      <p className="eyebrow mb-1.5">07 · HISTORY</p>
-      <h1 className="font-display lowercase text-2xl text-ink mb-2">Your library</h1>
-      <p className="text-muted text-sm mb-8 lowercase">
-        All the shorts you've generated, saved while your plan is active. Kept for 7 days after your plan ends. Reopen a project to keep editing its clips.
-      </p>
+      <p className="eyebrow mb-1.5">07 · {selfHosted ? 'PROJECTS' : 'HISTORY'}</p>
+      <h1 className="font-display lowercase text-2xl text-ink mb-2">{selfHosted ? 'Your projects' : 'Your library'}</h1>
+      {selfHosted ? (
+        <p className="text-muted text-sm mb-8 lowercase">
+          Every finished project on this server, newest first, kept for 7 days. Reopen one to keep editing its clips.{' '}
+          <a href="/history" className="text-brass hover:text-ink underline">Clip history</a> has descriptions, credits and YouTube upload.
+        </p>
+      ) : (
+        <p className="text-muted text-sm mb-8 lowercase">
+          All the shorts you've generated, saved while your plan is active. Kept for 7 days after your plan ends. Reopen a project to keep editing its clips.
+        </p>
+      )}
 
       {error && <p className="text-danger text-sm">{error}</p>}
       {reopenError && <p className="text-danger text-sm mb-4">{reopenError}</p>}
+      {ytMsg && <p className="text-sm mb-4 text-ink">{ytMsg}</p>}
 
       {videos && videos.length === 0 && (
         <div className="text-center py-20 text-muted">
@@ -113,6 +142,18 @@ export default function HistoryTab({ onReopenProject }) {
                           <Download size={14} /> Download
                         </a>
                       </div>
+                      {selfHosted && v.clip_n != null && ((ytDone[v.id] || v.youtube_id) ? (
+                        <a href={`https://studio.youtube.com/video/${ytDone[v.id] || v.youtube_id}/edit`} target="_blank" rel="noopener noreferrer"
+                           className="mt-2 text-micro font-mono uppercase text-brass hover:text-ink flex items-center gap-1">
+                          <Youtube size={14} /> On YouTube (private) · open in Studio
+                        </a>
+                      ) : (
+                        <button onClick={() => uploadToYouTube(v)} disabled={!!ytBusy}
+                                className="btn-ghost mt-2 w-full px-2 py-1.5 text-xs flex items-center justify-center gap-1"
+                                title={v.has_viral ? 'Uploads the viral edit with Claude-written title, description and tags' : 'Uploads with Claude-written title, description and tags'}>
+                          {ytBusy === v.id ? <><Loader2 size={14} className="animate-spin" /> uploading…</> : <><Youtube size={14} /> Upload to YouTube</>}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 ))}

@@ -850,7 +850,7 @@ function App() {
 
   // Read at failure time: the poll effect must not restart when auth settles.
   const historyAvailableRef = useRef(false);
-  historyAvailableRef.current = billingEnabled && isSignedIn;
+  historyAvailableRef.current = !billingEnabled || isSignedIn;
   const handleResetRef = useRef(null);
 
   useEffect(() => {
@@ -1006,7 +1006,7 @@ function App() {
   // dropped so a reload does not keep forcing the tab.
   const [autopilotConnected, setAutopilotConnected] = useState(null); // connect outcome, see lib/connectReturn.js
   useEffect(() => {
-    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
+    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts', 'streamers', 'queue'];
     const apply = () => {
       const hash = window.location.hash || '';
       if (!hash.startsWith('#app?')) return;
@@ -1372,7 +1372,10 @@ function App() {
     { id: 'ai-agent', ord: '04', icon: Bot, label: 'AI Agent', short: 'agent', byok: true },
     { id: 'ugc-gallery', ord: '05', icon: LayoutGrid, label: 'UGC Gallery', short: 'gallery', primary: true },
     { id: 'thumbnails', ord: '06', icon: Image, label: 'YouTube Studio', short: 'studio', primary: true },
-    ...(billingEnabled && isSignedIn ? [{ id: 'history', ord: '07', icon: History, label: 'History', short: 'history' }] : []),
+    ...(!billingEnabled || isSignedIn ? [{ id: 'history', ord: '07', icon: History, label: billingEnabled ? 'History' : 'Projects', short: billingEnabled ? 'history' : 'projects' }] : []),
+    // Self-hosted live clipper: streamer list + live status, served at /history/streamers.
+    ...(!billingEnabled ? [{ id: 'queue', ord: '07b', icon: Activity, label: 'Queue', short: 'queue' }] : []),
+    ...(!billingEnabled ? [{ id: 'streamers', ord: '07c', icon: Users, label: 'Streamers', short: 'streamers' }] : []),
     { id: 'settings', ord: '08', icon: Settings, label: 'Settings', short: 'settings' },
   ];
   const activeNav = navItems.find((n) => n.id === activeTab);
@@ -2150,10 +2153,20 @@ function App() {
                     <button onClick={() => setShowLogin(true)} className="btn-primary">sign in</button>
                   </div>
                 ) : (
-                  <HistoryTab onReopenProject={restoreProject} />
+                  <HistoryTab onReopenProject={restoreProject} selfHosted={!billingEnabled} />
                 )}
               </div>
             </div>
+          )}
+
+          {/* View: Streamers (self-hosted live clipper control page) */}
+          {activeTab === 'streamers' && (
+            <iframe src="/history/streamers" title="Streamers" className="w-full h-full border-0 bg-transparent" />
+          )}
+
+          {/* View: Queue (self-hosted live clipper: what is processing and what waits) */}
+          {activeTab === 'queue' && (
+            <iframe src="/history/queue" title="Clip queue" className="w-full h-full border-0 bg-transparent" />
           )}
 
           {activeTab === 'thumbnails' && (

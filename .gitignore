@@ -13,3 +13,15 @@ testdata/
 *.log
 *.bak
 __pycache__/
+watcher/status.json
+watcher/streamers.yaml*
+watcher/config.yaml
+watcher/facecam.json
+watcher/facecam/
+watcher/stacked.json
+watcher/sfx/
+watcher/music/*
+!watcher/music/README.md
+watcher/queue.json
+watcher/queue.lock
+watcher/cuts/

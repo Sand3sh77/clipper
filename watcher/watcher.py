@@ -32,8 +32,15 @@ import uuid
 import websockets
 import yaml
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stack  # noqa: E402  (stacked gameplay-over-facecam renders)
+import twitch  # noqa: E402  (Twitch: Helix live status + anonymous read-only chat)
+import cutqueue  # noqa: E402  (the editable queue of cuts waiting for OpenShorts)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
+for _k, _v in CFG["paths"].items():           # relative paths are relative to this folder
+    CFG["paths"][_k] = _v if os.path.isabs(_v) else os.path.join(HERE, _v)
 VENV_BIN = os.path.join(HERE, ".venv", "bin")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 KICK_HEADERS = {"User-Agent": UA, "Accept": "application/json", "Origin": "https://kick.com",
@@ -43,8 +50,13 @@ TERMINAL = {"completed", "failed", "error", "cancelled", "canceled", "not_found"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
 log = logging.getLogger("watcher")
 
+STREAMERS_FILE = os.path.join(HERE, "streamers.yaml")   # edited by the web Streamers page
+STATUS_FILE = os.path.join(HERE, "status.json")         # read by the web Streamers page
+
 disk_paused = False
+active = {}                   # slug -> Streamer currently being watched
 pending_jobs = set()          # OpenShorts job ids we submitted that are not finished
+scheduled_cuts = 0            # spikes waiting out after_seconds before they are cut
 cut_queue: asyncio.Queue = None
 
 
@@ -88,9 +100,12 @@ def utc_now():
 # ---------------------------------------------------------------- per streamer
 class Streamer:
     def __init__(self, cfg):
-        self.slug = cfg["slug"]
-        self.credit = cfg.get("credit") or self.slug
-        self.url = f"https://kick.com/{self.slug}"
+        self.slug = cfg["slug"]                       # internal key (buffer folder, status, facecam)
+        self.platform = cfg.get("platform", "kick")
+        self.login = cfg.get("login") or self.slug    # the channel name on that platform
+        self.credit = cfg.get("credit") or self.login
+        self.url = (f"https://www.twitch.tv/{self.login}" if self.platform == "twitch"
+                    else f"https://kick.com/{self.login}")
         self.buf = os.path.join(CFG["paths"]["buffer_dir"], self.slug)
         os.makedirs(self.buf, exist_ok=True)
         self.loud_file = os.path.join(self.buf, "loudness.log")
@@ -103,18 +118,20 @@ class Streamer:
         self.loud = collections.deque()                 # (t, rms dB)
         self.chat_since = None
         self.last_fire = 0.0
+        self.last_spike = None
+        self.last_cut_t = 0.0          # spike time of the last cut we queued
+        self.title = None
+        self.viewers = None
+        self.tasks = []
         self.win = sp["window_seconds"]
 
     # ---- live status + recorder
     async def live_loop(self):
         while True:
             try:
-                info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.slug}")
-                live = bool(info and info.get("livestream"))
-                if info:
-                    self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
+                live = await self.fetch_live()
                 if live != self.live:
-                    log.info("[%s] %s", self.slug, "LIVE: " + str((info.get("livestream") or {}).get("session_title")) if live else "offline")
+                    log.info("[%s] %s", self.slug, f"LIVE ({self.platform}): {self.title}" if live else "offline")
                 self.live = live
                 want_rec = live and not disk_paused
                 running = self.rec_proc and self.rec_proc.returncode is None
@@ -125,6 +142,20 @@ class Streamer:
             except Exception as e:  # noqa: BLE001 - keep polling whatever happens
                 log.warning("[%s] live check failed: %s", self.slug, e)
             await asyncio.sleep(CFG["record"]["live_poll_seconds"])
+
+    async def fetch_live(self):
+        """Update title/viewers/chat ids from the platform; True when live."""
+        if self.platform == "twitch":
+            st = await asyncio.to_thread(twitch.stream, self.login)
+            self.title, self.viewers = (st or {}).get("title"), (st or {}).get("viewer_count")
+            self.channel_id = self.chatroom_id = self.login
+            return st is not None
+        info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.login}")
+        ls = (info or {}).get("livestream") or {}
+        self.title, self.viewers = ls.get("session_title"), ls.get("viewer_count")
+        if info:
+            self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
+        return bool(info and info.get("livestream"))
 
     async def start_recorder(self):
         r = CFG["record"]
@@ -208,6 +239,12 @@ class Streamer:
             await asyncio.sleep(3)
 
     async def _chat_session(self):
+        if self.platform == "twitch":
+            if self.chat_since is None:
+                self.chat_since = time.time()
+            log.info("[%s] chat connected (twitch #%s, anonymous read-only)", self.slug, self.login)
+            await twitch.chat(self.login, lambda: self.msgs.append(time.time()), lambda: self.live)
+            return
         cid = str(uuid.uuid4())
         conn = await asyncio.to_thread(kick_web_post, f"/v1/realtime/channels/{self.channel_id}/chat/connection", {
             "client": {"id": cid, "type": "web"},
@@ -272,6 +309,7 @@ class Streamer:
                 sig = {"chat_5s": count, "baseline_5s": round(base, 2), "ratio": round(count / base, 2),
                        "audio_db": a_now, "audio_baseline_db": a_base, "audio_spike": audio_up}
                 log.info("[%s] SPIKE %s", self.slug, sig)
+                self.last_spike = {"time": utc_now().isoformat(timespec="seconds"), **sig}
                 self.on_spike(now, sig)
 
     def audio_spike(self, now):
@@ -283,27 +321,66 @@ class Streamer:
         return a_now - a_base >= CFG["spike"]["audio_db_over_baseline"], round(a_now, 1), round(a_base, 1)
 
     def on_spike(self, t, sig):
+        c = CFG["cut"]
+        window = c["before_seconds"] + c["after_seconds"]
+        overlap = window - (t - self.last_cut_t)
+        if overlap > window / 2:
+            log.info("[%s] spike merged: its cut would overlap the previous one by %ds", self.slug, int(overlap))
+            return
         if disk_paused:
             log.warning("[%s] spike skipped: disk below %s GB", self.slug, CFG["disk"]["pause_below_gb"])
             return
-        if len(pending_jobs) + cut_queue.qsize() >= CFG["cut"]["max_queued_jobs"]:
-            log.warning("[%s] spike skipped: %d jobs already queued", self.slug, len(pending_jobs) + cut_queue.qsize())
+        waiting = len(cutqueue.snapshot()["items"]) + cut_queue.qsize() + scheduled_cuts
+        if waiting >= max_waiting():
+            log.warning("[%s] spike skipped: %d cuts already waiting (queue full)", self.slug, waiting)
             return
+        self.last_cut_t = t
         asyncio.create_task(self._schedule_cut(t, sig))
 
     async def _schedule_cut(self, t, sig):
-        await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
-        await cut_queue.put((self, t, sig))
+        global scheduled_cuts
+        scheduled_cuts += 1
+        try:
+            await asyncio.sleep(CFG["cut"]["after_seconds"] + 8)   # let the buffer catch up past the spike
+            await cut_queue.put((self, t, sig))
+        finally:
+            scheduled_cuts -= 1
 
-    # ---- buffer cleanup
-    async def cleanup_loop(self):
-        keep = CFG["record"]["keep_minutes"] * 60
+    def start(self):
+        self.tasks = [asyncio.create_task(self.live_loop()), asyncio.create_task(self.chat_loop()),
+                      asyncio.create_task(self.detect_loop()), asyncio.create_task(self.facecam_loop())]
+
+    async def facecam_loop(self):
+        """Find this streamer's webcam on live footage soon after they go live, then
+        every 20 min, so every streamer has a box (or "no webcam") before any clip."""
         while True:
-            for name in os.listdir(self.buf):
-                p = os.path.join(self.buf, name)
-                if name.endswith(".ts") and time.time() - os.path.getmtime(p) > keep:
-                    os.remove(p)
-            await asyncio.sleep(60)
+            await asyncio.sleep(90)
+            chunks = self.segments()
+            if self.live and len(chunks) >= 2:
+                try:
+                    r = await asyncio.to_thread(stack.detect_for, self.slug, chunks[-2][1])
+                    log.info("[%s] webcam check: %s", self.slug,
+                             f"box {r.get('box')}" if r.get("has_facecam") else r.get("last_check", "none"))
+                except Exception as e:  # noqa: BLE001 - try again next round
+                    log.warning("[%s] webcam check failed: %s", self.slug, e)
+                await asyncio.sleep(20 * 60 - 90)
+
+    def stop(self, why):
+        self.stop_recorder(why)
+        for t in self.tasks:
+            t.cancel()
+        self.tasks = []
+
+    def snapshot(self):
+        now = time.time()
+        recording = bool(self.rec_proc and self.rec_proc.returncode is None)
+        return {"slug": self.slug, "platform": self.platform, "login": self.login,
+                "credit": self.credit, "url": self.url, "live": self.live,
+                "title": self.title, "viewers": self.viewers, "recording": recording,
+                "chat_connected": self.chat_since is not None,
+                "chat_5s": len([t for t in self.msgs if t >= now - self.win]),
+                "audio_db": round(self.loud[-1][1], 1) if self.loud else None,
+                "last_spike": self.last_spike}
 
     def segments(self):
         segs = []
@@ -347,7 +424,11 @@ def make_cut(st: Streamer, t):
     return out, stamp
 
 
-def submit(path):
+def max_waiting():
+    return int(CFG["cut"].get("max_waiting", 8))
+
+
+def submit(path, settings=None):
     st, body = os_api("POST", "/api/uploads", {"filename": os.path.basename(path)})
     if st != 200:
         raise RuntimeError(f"upload slot {st}: {body}")
@@ -357,59 +438,239 @@ def submit(path):
                          headers={"Content-Length": str(size), "Content-Type": "video/mp4"}, timeout=600)
     if st != 200:
         raise RuntimeError(f"upload {st}: {put}")
-    o = CFG["openshorts"]
-    st, job = os_api("POST", "/api/process", {
-        "upload_id": body["upload_id"], "acknowledged": True, "output_format": o["output_format"],
-        "target_clips": o["target_clips"], "clip_min_seconds": o["clip_min_seconds"],
-        "clip_max_seconds": o["clip_max_seconds"]})
+    o = {**CFG["openshorts"], **{k: v for k, v in (settings or {}).items() if v is not None}}
+    req = {"upload_id": body["upload_id"], "acknowledged": True, "output_format": o["output_format"],
+           "target_clips": o["target_clips"], "clip_min_seconds": o["clip_min_seconds"],
+           "clip_max_seconds": o["clip_max_seconds"]}
+    for k in ("source_start", "source_end"):          # trim of the cut chosen on the Queue page
+        if o.get(k) is not None:
+            req[k] = o[k]
+    st, job = os_api("POST", "/api/process", req)
     if st != 200 or not job.get("job_id"):
         raise RuntimeError(f"process {st}: {job}")
     return job["job_id"]
 
 
+def enqueue_cut(st, t, sig, top=False):
+    """Cut ~3 min around t from the buffer, grab a thumbnail at the spike and add
+    it to the cut queue. Returns the queue id (None when the queue is full)."""
+    path, stamp = make_cut(st, t)
+    thumb = path[:-4] + ".jpg"
+    for at in (CFG["cut"]["before_seconds"], 1.0):    # the spike, or the start if the cut is short
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{at:.1f}", "-i", path,
+                        "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", thumb], timeout=60)
+        if os.path.exists(thumb) and os.path.getsize(thumb) > 0:
+            break
+    item = {"slug": st.slug, "platform": st.platform, "login": st.login, "credit": st.credit,
+            "channel_url": st.url, "signals": sig,
+            "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "cut": os.path.basename(path), "thumb": os.path.basename(thumb) if os.path.exists(thumb) else None,
+            "spike_offset": CFG["cut"]["before_seconds"]}
+    qid = cutqueue.add(item, top=top, max_waiting=None if top else max_waiting())
+    if not qid:
+        os.remove(path)
+        if os.path.exists(thumb):
+            os.remove(thumb)
+    return qid
+
+
 async def cut_worker():
     while True:
         st, t, sig = await cut_queue.get()
-        path = None
         try:
-            path, stamp = await asyncio.to_thread(make_cut, st, t)
-            job_id = await asyncio.to_thread(submit, path)
+            qid = await asyncio.to_thread(enqueue_cut, st, t, sig)
+            log.info("[%s] cut queued (%s)", st.slug, qid or "queue full, dropped")
+        except Exception as e:  # noqa: BLE001 - one failed cut must not stop the worker
+            log.error("[%s] cut failed: %s", st.slug, e)
+        finally:
+            cut_queue.task_done()
+
+
+def openshorts_busy():
+    """True while one of our jobs is queued or processing inside OpenShorts."""
+    for jid in list(pending_jobs):
+        st, body = os_api("GET", f"/api/status/{jid}")
+        if st == 200 and str(body.get("status")) in ("queued", "processing", "pending", "running"):
+            return True
+    return False
+
+
+async def submit_loop():
+    """Feed OpenShorts the top of the cut queue, one job at a time."""
+    while True:
+        await asyncio.sleep(5)
+        try:
+            if disk_paused or await asyncio.to_thread(openshorts_busy):
+                continue
+            item = cutqueue.pop_next()
+            if not item:
+                continue
+            path = os.path.join(CFG["paths"]["cuts_dir"], item["cut"])
+            try:
+                job_id = await asyncio.to_thread(submit, path, item.get("settings"))
+            except Exception as e:  # noqa: BLE001 - put it back on top and retry later
+                item["errors"] = item.get("errors", 0) + 1
+                log.error("[%s] submit failed (%d): %s", item["slug"], item["errors"], e)
+                if item["errors"] < 3:
+                    cutqueue.add(item, top=True)
+                continue
             pending_jobs.add(job_id)
-            rec = {"job_id": job_id, "streamer": st.slug, "credit": st.credit, "channel_url": st.url,
-                   "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                   "signals": sig, "submitted": utc_now().isoformat(timespec="seconds")}
+            rec = {k: item.get(k) for k in ("slug", "platform", "login", "credit", "channel_url",
+                                            "spike_time", "signals")}
+            rec = {"job_id": job_id, "streamer": rec.pop("slug"), **rec,
+                   "settings": item.get("settings"), "submitted": utc_now().isoformat(timespec="seconds")}
             with open(CFG["paths"]["jobs_log"], "a") as f:
                 f.write(json.dumps(rec) + "\n")
-            log.info("[%s] submitted job %s (%s)", st.slug, job_id, os.path.basename(path))
-        except Exception as e:  # noqa: BLE001 - one failed cut must not stop the worker
-            log.error("[%s] cut/submit failed: %s", st.slug, e)
-        finally:
-            if path and os.path.exists(path):
-                os.remove(path)     # OpenShorts keeps its own copy of the upload
-            cut_queue.task_done()
+            for k in ("cut", "thumb"):        # OpenShorts keeps its own copy of the upload
+                if item.get(k) and os.path.exists(os.path.join(CFG["paths"]["cuts_dir"], item[k])):
+                    os.remove(os.path.join(CFG["paths"]["cuts_dir"], item[k]))
+            log.info("[%s] submitted job %s from the queue", item["slug"], job_id)
+        except Exception as e:  # noqa: BLE001
+            log.error("submit loop error: %s", e)
+
+
+_stack_lock = None
+
+
+async def stack_job(jid):
+    """Gameplay-on-top / facecam-below render of a finished job, one at a time."""
+    global _stack_lock
+    _stack_lock = _stack_lock or asyncio.Lock()
+    async with _stack_lock:
+        try:
+            rep = await asyncio.to_thread(stack.render_job, jid)
+            ok = sum(1 for r in rep.values() if r.get("stacked")) if isinstance(rep, dict) else 0
+            log.info("job %s stacked %d/%d clips", jid, ok, len(rep or {}))
+        except Exception as e:  # noqa: BLE001 - OpenShorts' own render is still there
+            log.error("job %s stacking failed: %s", jid, e)
+
+
+finished_jobs = set()
+
+
+def adopt_recent_jobs(hours=2):
+    """Pick up jobs other processes submitted (trigger.py / Clip now) so they are
+    tracked, counted toward the queue limit and stacked when they finish."""
+    cutoff = utc_now() - dt.timedelta(hours=hours)
+    try:
+        with open(CFG["paths"]["jobs_log"]) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    if (r["job_id"] not in finished_jobs
+                            and dt.datetime.fromisoformat(r["submitted"]) > cutoff):
+                        pending_jobs.add(r["job_id"])
+                except (ValueError, KeyError):
+                    continue
+    except FileNotFoundError:
+        pass
 
 
 async def jobs_loop():
     while True:
+        adopt_recent_jobs()
         for jid in list(pending_jobs):
             st, body = await asyncio.to_thread(os_api, "GET", f"/api/status/{jid}")
             status = "not_found" if st == 404 else str(body.get("status", ""))
             if status in TERMINAL:
                 pending_jobs.discard(jid)
+                finished_jobs.add(jid)
+                if cutqueue.take_discard(jid):
+                    await asyncio.to_thread(stack.delete_job, jid)
+                    log.info("job %s discarded as requested", jid)
+                    continue
                 n = len((body.get("result") or {}).get("clips") or [])
                 log.info("job %s %s (%d clips)", jid, status, n)
+                if status == "completed" and n:
+                    asyncio.create_task(stack_job(jid))
         await asyncio.sleep(20)
 
 
-async def disk_loop(streamers):
+def load_streamer_list():
+    """streamers.yaml (managed from the web page) wins over config.yaml's list."""
+    if os.path.exists(STREAMERS_FILE):
+        with open(STREAMERS_FILE) as f:
+            return (yaml.safe_load(f) or {}).get("streamers") or []
+    return CFG.get("streamers") or []
+
+
+def reconcile():
+    """Start watchers for newly enabled streamers, stop removed/disabled ones."""
+    want = {}
+    for s in load_streamer_list():
+        slug = str(s.get("slug") or "").strip().lower()
+        if slug and s.get("enabled", True):
+            want[slug] = s
+    for slug in list(active):
+        if slug not in want:
+            active.pop(slug).stop("disabled")
+            log.info("[%s] no longer watched", slug)
+    for slug, cfg in want.items():
+        if slug in active:
+            active[slug].credit = cfg.get("credit") or slug
+        else:
+            st = Streamer({**cfg, "slug": slug})
+            active[slug] = st
+            st.start()
+            log.info("[%s] now watched (credit @%s)", slug, st.credit)
+
+
+async def manage_loop():
+    last = None
+    while True:
+        try:
+            m = os.path.getmtime(STREAMERS_FILE) if os.path.exists(STREAMERS_FILE) else 0
+            if m != last:
+                last = m
+                reconcile()
+        except Exception as e:  # noqa: BLE001 - a bad edit must not kill the watcher
+            log.error("could not apply streamer list: %s", e)
+        await asyncio.sleep(5)
+
+
+async def status_loop():
+    while True:
+        try:
+            snap = {"updated": utc_now().isoformat(timespec="seconds"), "disk_free_gb": round(free_gb(), 1),
+                    "disk_paused": disk_paused, "pending_jobs": sorted(pending_jobs),
+                    "queued_cuts": cut_queue.qsize(), "streamers": {k: v.snapshot() for k, v in active.items()}}
+            tmp = STATUS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(snap, f)
+            os.replace(tmp, STATUS_FILE)
+        except Exception as e:  # noqa: BLE001
+            log.warning("status write failed: %s", e)
+        await asyncio.sleep(3)
+
+
+def sweep_buffers():
+    """Delete chunks older than keep_minutes for every streamer folder, including
+    ones that were disabled or removed (their own cleanup task is gone)."""
+    keep = CFG["record"]["keep_minutes"] * 60
+    root = CFG["paths"]["buffer_dir"]
+    for d in os.listdir(root):
+        path = os.path.join(root, d)
+        if not os.path.isdir(path):
+            continue
+        for name in os.listdir(path):
+            p = os.path.join(path, name)
+            if name.endswith(".ts") and time.time() - os.path.getmtime(p) > keep:
+                os.remove(p)
+
+
+async def disk_loop():
     global disk_paused
     d = CFG["disk"]
     while True:
+        try:
+            sweep_buffers()
+        except OSError as ex:
+            log.warning("buffer sweep failed: %s", ex)
         gb = free_gb()
         if not disk_paused and gb < d["pause_below_gb"]:
             disk_paused = True
             log.warning("free disk %.1f GB < %s GB: pausing recording and cuts", gb, d["pause_below_gb"])
-            for s in streamers:
+            for s in active.values():
                 s.stop_recorder("disk low")
         elif disk_paused and gb > d["resume_above_gb"]:
             disk_paused = False
@@ -421,34 +682,19 @@ async def main():
     global cut_queue
     cut_queue = asyncio.Queue()
     os.makedirs(CFG["paths"]["buffer_dir"], exist_ok=True)
-    streamers = [Streamer(s) for s in CFG.get("streamers", []) if s.get("enabled", True)]
-    if not streamers:
-        log.error("no enabled streamers in config.yaml")
-        return
-    log.info("watching: %s", ", ".join(s.slug for s in streamers))
     # Re-adopt jobs submitted in the last 2 h so the queue limit survives restarts;
     # jobs_loop drops the ones that already finished.
-    try:
-        cutoff = utc_now() - dt.timedelta(hours=2)
-        with open(CFG["paths"]["jobs_log"]) as f:
-            for line in f:
-                r = json.loads(line)
-                if dt.datetime.fromisoformat(r["submitted"]) > cutoff:
-                    pending_jobs.add(r["job_id"])
-    except (FileNotFoundError, ValueError, KeyError):
-        pass
+    adopt_recent_jobs()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sg in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sg, stop.set)
     tasks = [asyncio.create_task(cut_worker()), asyncio.create_task(jobs_loop()),
-             asyncio.create_task(disk_loop(streamers))]
-    for s in streamers:
-        tasks += [asyncio.create_task(s.live_loop()), asyncio.create_task(s.chat_loop()),
-                  asyncio.create_task(s.detect_loop()), asyncio.create_task(s.cleanup_loop())]
+             asyncio.create_task(disk_loop()), asyncio.create_task(manage_loop()),
+             asyncio.create_task(status_loop()), asyncio.create_task(submit_loop())]
     await stop.wait()
-    for s in streamers:
-        s.stop_recorder("shutdown")
+    for s in active.values():
+        s.stop("shutdown")
     for t in tasks:
         t.cancel()
 
