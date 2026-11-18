@@ -13,3 +13,6 @@ testdata/
 *.log
 *.bak
 __pycache__/
+watcher/status.json
+watcher/streamers.yaml*
+watcher/config.yaml

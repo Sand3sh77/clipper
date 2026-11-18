@@ -4,6 +4,7 @@ After=docker.service
 
 [Service]
 Environment=JOB_RETENTION_SECONDS=604800
+Environment=YOUTUBE_REDIRECT_URI=https://clips.example.com/history/oauth/callback
 ExecStart=/usr/bin/python3 -I /root/clipper/history/history.py
 Restart=always
 RestartSec=5

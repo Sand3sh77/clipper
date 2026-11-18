@@ -1,6 +1,6 @@
 """Direct YouTube upload (YouTube Data API v3, OAuth 2.0), standard library only.
 
-Files in ~/clipper/youtube (root-only):
+Files in <repo>/youtube (owner-only; set YOUTUBE_DIR to move them):
   client_secret.json  OAuth "Web application" client from Google Cloud
   token.json          refresh token, written by the /history/oauth/callback flow
   uploads.json        {"<job_id>/<clip_n>": {"video_id", "uploaded"}} so nothing goes up twice
@@ -15,11 +15,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-YT_DIR = os.environ.get("YOUTUBE_DIR", "/root/clipper/youtube")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+YT_DIR = os.environ.get("YOUTUBE_DIR", os.path.join(REPO, "youtube"))
 CLIENT_FILE = os.path.join(YT_DIR, "client_secret.json")
 TOKEN_FILE = os.path.join(YT_DIR, "token.json")
 UPLOADS_FILE = os.path.join(YT_DIR, "uploads.json")
-REDIRECT_URI = os.environ.get("YOUTUBE_REDIRECT_URI", "https://northstar.aigeeks.dev/history/oauth/callback")
+# Must match the OAuth client's authorized redirect URI, e.g.
+# https://clips.example.com/history/oauth/callback
+REDIRECT_URI = os.environ.get("YOUTUBE_REDIRECT_URI", "")
 SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 PRIVACY = os.environ.get("YOUTUBE_PRIVACY", "private")
 CATEGORY_GAMING = "20"
@@ -36,7 +39,7 @@ def _client():
 
 
 def configured():
-    return os.path.exists(CLIENT_FILE)
+    return os.path.exists(CLIENT_FILE) and bool(REDIRECT_URI)
 
 
 def connected():

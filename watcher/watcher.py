@@ -34,6 +34,8 @@ import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
+for _k, _v in CFG["paths"].items():           # relative paths are relative to this folder
+    CFG["paths"][_k] = _v if os.path.isabs(_v) else os.path.join(HERE, _v)
 VENV_BIN = os.path.join(HERE, ".venv", "bin")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 KICK_HEADERS = {"User-Agent": UA, "Accept": "application/json", "Origin": "https://kick.com",

@@ -1,14 +1,13 @@
-# Kick live clipper. Only add streamers who run a clipping program.
+# Copy to config.yaml. Only add streamers who run a clipping program.
 streamers:
-  - slug: cr7horaa          # kick.com/<slug>
-    credit: cr7horaa        # the @handle put in the clip description
-    enabled: true           # TEST channel (not GTA, clipping program not checked)
+  - slug: some_streamer      # kick.com/<slug>
+    credit: some_streamer    # the @handle put in the clip description
+    enabled: true
 
-paths:
-  buffer_dir: /root/clipper/watcher/buffer   # rolling 2-min chunks, per streamer
-  cuts_dir: /root/clipper/watcher/cuts       # 3-min cuts awaiting upload (deleted after)
-  jobs_log: /root/clipper/watcher/jobs.jsonl # read by the /history page
-
+paths:                       # relative to this folder
+  buffer_dir: buffer         # rolling 2-min chunks, per streamer
+  cuts_dir: cuts             # 3-min cuts awaiting upload (deleted after)
+  jobs_log: jobs.jsonl       # read by the history page
 record:
   quality: 720p60,720p,best
   chunk_seconds: 120

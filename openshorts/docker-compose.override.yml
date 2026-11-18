@@ -1,5 +1,5 @@
 # Local override (not in upstream): bind everything to 127.0.0.1 only and cap
-# resources so OpenShorts can't starve the other services on this VPS.
+# resources so OpenShorts can't starve other services on the host.
 services:
   backend:
     ports: !override

@@ -1,7 +1,6 @@
-# Append to /etc/caddy/Caddyfile. Hash: caddy hash-password
-# GTA clipper (OpenShorts dashboard, ~/clipper). Password over the whole site:
-# self-hosted OpenShorts has no login of its own.
-northstar.aigeeks.dev {
+# Add to the Caddyfile and replace the domain. Hash: caddy hash-password
+# Password over the whole site: self-hosted OpenShorts has no login of its own.
+clips.example.com {
     basic_auth {
         clipper <bcrypt-hash-from-caddy-hash-password>
     }

@@ -6,7 +6,7 @@ its own browser started. This page reads the jobs straight from the output
 directory (each job folder holds *_metadata.json + the rendered clips), numbers
 them in creation order and links clips through the dashboard's /videos/ proxy.
 
-Optional: ~/clipper/watcher/jobs.jsonl lines {"job_id","streamer","credit",
+Optional: watcher/jobs.jsonl lines {"job_id","streamer","credit",
 "spike_time","channel_url"} annotate jobs created by the Kick watcher.
 
 Env: HISTORY_HOST (127.0.0.1), HISTORY_PORT (8513), OUTPUT_DIR, WATCHER_JOBS.
@@ -27,8 +27,8 @@ import youtube as yt  # noqa: E402
 HOST = os.environ.get("HISTORY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HISTORY_PORT", "8513"))
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/var/lib/docker/volumes/openshorts_os_output/_data")
-WATCHER_JOBS = os.environ.get("WATCHER_JOBS", "/root/clipper/watcher/jobs.jsonl")
-PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "https://northstar.aigeeks.dev")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WATCHER_JOBS = os.environ.get("WATCHER_JOBS", os.path.join(REPO, "watcher", "jobs.jsonl"))
 RETENTION_S = int(os.environ.get("JOB_RETENTION_SECONDS", "604800"))
 JOB_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CLIP_RE = re.compile(r"_clip_(\d+)\.mp4$")
@@ -116,7 +116,7 @@ def render(jobs, notes, msg=""):
     total_clips = sum(len(j["clips"]) for j in jobs)
     done = yt.uploads()
     if not yt.configured():
-        ytbar = '<span class="sub">YouTube: no client_secret.json</span>'
+        ytbar = '<span class="sub">YouTube: needs client_secret.json + YOUTUBE_REDIRECT_URI</span>'
     elif yt.connected():
         ytbar = '<span class="chip">YouTube connected</span>'
     else:
@@ -214,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/history/oauth/start":
             if not yt.configured():
-                return self.back("No ~/clipper/youtube/client_secret.json on the server.")
+                return self.back("YouTube is not configured: add youtube/client_secret.json and set YOUTUBE_REDIRECT_URI.")
             return self.redirect(yt.auth_url())
         if u.path == "/history/oauth/callback":
             if q.get("error"):
@@ -241,8 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         # The browser re-sends the site password on cross-site form posts, so
         # only accept posts that come from this site's own page.
-        src = self.headers.get("Origin") or self.headers.get("Referer") or ""
-        if not src.startswith(PUBLIC_ORIGIN):
+        src = urlparse(self.headers.get("Origin") or self.headers.get("Referer") or "")
+        if not src.netloc or src.netloc != self.headers.get("Host"):
             self.send_error(403, "cross-site request refused")
             return
         n_len = int(self.headers.get("Content-Length") or 0)
