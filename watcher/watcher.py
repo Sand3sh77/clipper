@@ -482,13 +482,36 @@ async def stack_job(jid):
             log.error("job %s stacking failed: %s", jid, e)
 
 
+finished_jobs = set()
+
+
+def adopt_recent_jobs(hours=2):
+    """Pick up jobs other processes submitted (trigger.py / Clip now) so they are
+    tracked, counted toward the queue limit and stacked when they finish."""
+    cutoff = utc_now() - dt.timedelta(hours=hours)
+    try:
+        with open(CFG["paths"]["jobs_log"]) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    if (r["job_id"] not in finished_jobs
+                            and dt.datetime.fromisoformat(r["submitted"]) > cutoff):
+                        pending_jobs.add(r["job_id"])
+                except (ValueError, KeyError):
+                    continue
+    except FileNotFoundError:
+        pass
+
+
 async def jobs_loop():
     while True:
+        adopt_recent_jobs()
         for jid in list(pending_jobs):
             st, body = await asyncio.to_thread(os_api, "GET", f"/api/status/{jid}")
             status = "not_found" if st == 404 else str(body.get("status", ""))
             if status in TERMINAL:
                 pending_jobs.discard(jid)
+                finished_jobs.add(jid)
                 n = len((body.get("result") or {}).get("clips") or [])
                 log.info("job %s %s (%d clips)", jid, status, n)
                 if status == "completed" and n:
@@ -594,15 +617,7 @@ async def main():
     os.makedirs(CFG["paths"]["buffer_dir"], exist_ok=True)
     # Re-adopt jobs submitted in the last 2 h so the queue limit survives restarts;
     # jobs_loop drops the ones that already finished.
-    try:
-        cutoff = utc_now() - dt.timedelta(hours=2)
-        with open(CFG["paths"]["jobs_log"]) as f:
-            for line in f:
-                r = json.loads(line)
-                if dt.datetime.fromisoformat(r["submitted"]) > cutoff:
-                    pending_jobs.add(r["job_id"])
-    except (FileNotFoundError, ValueError, KeyError):
-        pass
+    adopt_recent_jobs()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sg in (signal.SIGTERM, signal.SIGINT):
