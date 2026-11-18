@@ -27,7 +27,8 @@ try:
     job_id = w.submit(path)
 finally:
     os.remove(path)
-rec = {"job_id": job_id, "streamer": st.slug, "credit": st.credit, "channel_url": st.url,
+rec = {"job_id": job_id, "streamer": st.slug, "platform": st.platform, "login": st.login,
+       "credit": st.credit, "channel_url": st.url,
        "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
        "signals": {"manual": True}, "submitted": w.utc_now().isoformat(timespec="seconds")}
 with open(w.CFG["paths"]["jobs_log"], "a") as f:

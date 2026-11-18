@@ -34,6 +34,7 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stack  # noqa: E402  (stacked gameplay-over-facecam renders)
+import twitch  # noqa: E402  (Twitch: Helix live status + anonymous read-only chat)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = yaml.safe_load(open(os.environ.get("WATCHER_CONFIG", os.path.join(HERE, "config.yaml"))))
@@ -98,9 +99,12 @@ def utc_now():
 # ---------------------------------------------------------------- per streamer
 class Streamer:
     def __init__(self, cfg):
-        self.slug = cfg["slug"]
-        self.credit = cfg.get("credit") or self.slug
-        self.url = f"https://kick.com/{self.slug}"
+        self.slug = cfg["slug"]                       # internal key (buffer folder, status, facecam)
+        self.platform = cfg.get("platform", "kick")
+        self.login = cfg.get("login") or self.slug    # the channel name on that platform
+        self.credit = cfg.get("credit") or self.login
+        self.url = (f"https://www.twitch.tv/{self.login}" if self.platform == "twitch"
+                    else f"https://kick.com/{self.login}")
         self.buf = os.path.join(CFG["paths"]["buffer_dir"], self.slug)
         os.makedirs(self.buf, exist_ok=True)
         self.loud_file = os.path.join(self.buf, "loudness.log")
@@ -124,14 +128,9 @@ class Streamer:
     async def live_loop(self):
         while True:
             try:
-                info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.slug}")
-                live = bool(info and info.get("livestream"))
-                ls = (info or {}).get("livestream") or {}
-                self.title, self.viewers = ls.get("session_title"), ls.get("viewer_count")
-                if info:
-                    self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
+                live = await self.fetch_live()
                 if live != self.live:
-                    log.info("[%s] %s", self.slug, "LIVE: " + str((info.get("livestream") or {}).get("session_title")) if live else "offline")
+                    log.info("[%s] %s", self.slug, f"LIVE ({self.platform}): {self.title}" if live else "offline")
                 self.live = live
                 want_rec = live and not disk_paused
                 running = self.rec_proc and self.rec_proc.returncode is None
@@ -142,6 +141,20 @@ class Streamer:
             except Exception as e:  # noqa: BLE001 - keep polling whatever happens
                 log.warning("[%s] live check failed: %s", self.slug, e)
             await asyncio.sleep(CFG["record"]["live_poll_seconds"])
+
+    async def fetch_live(self):
+        """Update title/viewers/chat ids from the platform; True when live."""
+        if self.platform == "twitch":
+            st = await asyncio.to_thread(twitch.stream, self.login)
+            self.title, self.viewers = (st or {}).get("title"), (st or {}).get("viewer_count")
+            self.channel_id = self.chatroom_id = self.login
+            return st is not None
+        info = await asyncio.to_thread(kick_get, f"/v2/channels/{self.login}")
+        ls = (info or {}).get("livestream") or {}
+        self.title, self.viewers = ls.get("session_title"), ls.get("viewer_count")
+        if info:
+            self.channel_id, self.chatroom_id = info.get("id"), (info.get("chatroom") or {}).get("id")
+        return bool(info and info.get("livestream"))
 
     async def start_recorder(self):
         r = CFG["record"]
@@ -225,6 +238,12 @@ class Streamer:
             await asyncio.sleep(3)
 
     async def _chat_session(self):
+        if self.platform == "twitch":
+            if self.chat_since is None:
+                self.chat_since = time.time()
+            log.info("[%s] chat connected (twitch #%s, anonymous read-only)", self.slug, self.login)
+            await twitch.chat(self.login, lambda: self.msgs.append(time.time()), lambda: self.live)
+            return
         cid = str(uuid.uuid4())
         conn = await asyncio.to_thread(kick_web_post, f"/v1/realtime/channels/{self.channel_id}/chat/connection", {
             "client": {"id": cid, "type": "web"},
@@ -339,7 +358,8 @@ class Streamer:
     def snapshot(self):
         now = time.time()
         recording = bool(self.rec_proc and self.rec_proc.returncode is None)
-        return {"slug": self.slug, "credit": self.credit, "url": self.url, "live": self.live,
+        return {"slug": self.slug, "platform": self.platform, "login": self.login,
+                "credit": self.credit, "url": self.url, "live": self.live,
                 "title": self.title, "viewers": self.viewers, "recording": recording,
                 "chat_connected": self.chat_since is not None,
                 "chat_5s": len([t for t in self.msgs if t >= now - self.win]),
@@ -416,7 +436,8 @@ async def cut_worker():
             path, stamp = await asyncio.to_thread(make_cut, st, t)
             job_id = await asyncio.to_thread(submit, path)
             pending_jobs.add(job_id)
-            rec = {"job_id": job_id, "streamer": st.slug, "credit": st.credit, "channel_url": st.url,
+            rec = {"job_id": job_id, "streamer": st.slug, "platform": st.platform, "login": st.login,
+                   "credit": st.credit, "channel_url": st.url,
                    "spike_time": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                    "signals": sig, "submitted": utc_now().isoformat(timespec="seconds")}
             with open(CFG["paths"]["jobs_log"], "a") as f:
