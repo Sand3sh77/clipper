@@ -1,6 +1,6 @@
 # clipper
 
-Live Kick stream clipper. [OpenShorts](https://github.com/mutonby/openshorts) (MIT)
+Live Kick and Twitch stream clipper. [OpenShorts](https://github.com/mutonby/openshorts) (MIT)
 picks moments, transcribes and captions; this repo adds the live-stream glue.
 
 - `main`: unmodified OpenShorts at upstream `07967c3` in `openshorts/`.
@@ -13,7 +13,7 @@ picks moments, transcribes and captions; this repo adds the live-stream glue.
 | `openshorts/docker-compose.override.yml` | localhost-only ports 8510-8512, CPU/RAM caps, image code + volumes, fixed `br-openshorts` network | `docker compose -p openshorts up -d` |
 | `openshorts/dashboard/src` | dashboard patches: Projects tab and Streamers tab when self-hosted | (Vite dev server) |
 | `llm-bridge/` | OpenAI-compatible endpoint backed by headless Claude Code (text + images) | `clipper-llm-bridge` |
-| `watcher/` | Kick recorder, chat/audio spike detection, cuts to OpenShorts, stacked renders | `clipper-watcher` (CPUQuota=200%, MemoryMax=4G) |
+| `watcher/` | Kick/Twitch recorder, chat/audio spike detection, cuts to OpenShorts, stacked and viral renders | `clipper-watcher` (CPUQuota=200%, MemoryMax=4G) |
 | `history/` | clip history, streamer management, YouTube upload with generated SEO copy | `clipper-history` |
 | `deploy/` | systemd units, Caddy site, firewall rule | |
 
@@ -43,7 +43,11 @@ picks moments, transcribes and captions; this repo adds the live-stream glue.
    `clipper-llm-bridge clipper-watcher clipper-history`.
 5. Add `deploy/caddy/clipper.caddy` to the Caddyfile with your domain and a
    `caddy hash-password` hash, `caddy validate`, `systemctl reload caddy`.
-6. YouTube: OAuth "Web application" client with redirect
+6. Twitch (optional): create an application at https://dev.twitch.tv/console and put
+   `TWITCH_CLIENT_ID=` / `TWITCH_CLIENT_SECRET=` in `watcher/twitch.env` (chmod 600).
+   Live status uses the official Helix API with that app; chat is read with Twitch's
+   anonymous read-only IRC login.
+7. YouTube: OAuth "Web application" client with redirect
    `https://<your-domain>/history/oauth/callback`, saved as
    `youtube/client_secret.json` (chmod 600), then Connect YouTube on the history page.
 

@@ -7,7 +7,7 @@ directory (each job folder holds *_metadata.json + the rendered clips), numbers
 them in creation order and links clips through the dashboard's /videos/ proxy.
 
 Optional: watcher/jobs.jsonl lines {"job_id","streamer","credit",
-"spike_time","channel_url"} annotate jobs created by the Kick watcher.
+"spike_time","channel_url"} annotate jobs created by the live watcher.
 
 Env: HISTORY_HOST (127.0.0.1), HISTORY_PORT (8513), OUTPUT_DIR, WATCHER_JOBS.
 """
@@ -420,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
         if note.get("credit") or note.get("streamer"):
             credit = f"Credit: @{streamer}"
             if credit.lower() not in desc.lower():         # clipping programs require the credit
-                desc = f"{desc}\n\n{credit}" + (f" (live on Kick: {note['channel_url']})" if note.get("channel_url") else "")
+                desc = f"{desc}\n\n{credit}" + (f" (live on {seo.platform_name(note['channel_url'])}: {note['channel_url']})" if note.get("channel_url") else "")
         tags = [t.strip() for t in (form.get("tags") or ", ".join(gen["tags"])).split(",") if t.strip()]
         key = f"{job_id}/{n}"
         try:

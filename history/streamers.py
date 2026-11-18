@@ -12,11 +12,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 
 import yaml
+
+REPO_ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_, "watcher"))
+import twitch  # noqa: E402  (official Helix API; chat is read by the watcher)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER_DIR = os.path.join(REPO, "watcher")
@@ -73,6 +78,32 @@ def load_status():
         return {"streamers": {}, "stale": True}
 
 
+def parse_channel(text, platform="kick"):
+    """(platform, login) from a link or name: kick.com/x, twitch.tv/x, twitch:x, @x or x."""
+    t = (text or "").strip().lower()
+    m = re.search(r"(kick\.com|twitch\.tv)/([a-z0-9_-]+)", t)
+    if m:
+        platform, t = ("twitch" if "twitch" in m.group(1) else "kick"), m.group(2)
+    elif t.startswith(("twitch:", "kick:")):
+        platform, t = t.split(":", 1)
+    t = t.lstrip("@")
+    ok = re.fullmatch(r"[a-z0-9_]{3,25}", t) if platform == "twitch" else SLUG_RE.match(t)
+    return (platform, t) if ok else (platform, None)
+
+
+def platform_of(entry):
+    return entry.get("platform", "kick")
+
+
+def login_of(entry):
+    return entry.get("login") or entry.get("slug")
+
+
+def channel_url(entry):
+    return (f"https://www.twitch.tv/{login_of(entry)}" if platform_of(entry) == "twitch"
+            else f"https://kick.com/{login_of(entry)}")
+
+
 def parse_slug(text):
     t = (text or "").strip().lower()
     m = re.search(r"kick\.com/([a-z0-9_-]+)", t)
@@ -112,18 +143,33 @@ def handle_post(form):
     action = form.get("action", "")
     items = load_list()
     if action == "add":
-        slug = parse_slug(form.get("slug"))
-        if not slug:
-            return "Enter a Kick channel name or link, e.g. kick.com/somestreamer."
-        if any(str(s.get("slug", "")).lower() == slug for s in items):
-            return f"{slug} is already in the list."
-        ch = kick_channel(slug)
-        if not ch:
-            return f"Kick has no channel called {slug} (or Kick did not answer)."
-        credit = (form.get("credit") or "").strip().lstrip("@") or ch.get("slug")
-        items.append({"slug": ch["slug"], "credit": credit[:60], "enabled": True})
+        platform, login = parse_channel(form.get("slug"), form.get("platform") or "kick")
+        if not login:
+            return "Enter a channel link or name, e.g. kick.com/somestreamer or twitch.tv/somestreamer."
+        key = f"twitch-{login}" if platform == "twitch" else login
+        if any(str(s.get("slug", "")).lower() == key for s in items):
+            return f"{login} on {platform.title()} is already in the list."
+        credit = (form.get("credit") or "").strip().lstrip("@")
+        if platform == "twitch":
+            if not twitch.configured():
+                return ("Twitch needs your own Twitch developer app: add TWITCH_CLIENT_ID and "
+                        "TWITCH_CLIENT_SECRET to watcher/twitch.env on the server.")
+            try:
+                u = twitch.user(login)
+            except Exception as ex:  # noqa: BLE001 - show the reason
+                return f"Twitch API error: {ex}"
+            if not u:
+                return f"Twitch has no channel called {login}."
+            login = u["login"]
+            items.append({"slug": f"twitch-{login}", "platform": "twitch", "login": login,
+                          "credit": (credit or u.get("display_name") or login)[:60], "enabled": True})
+        else:
+            ch = kick_channel(login)
+            if not ch:
+                return f"Kick has no channel called {login} (or Kick did not answer)."
+            items.append({"slug": ch["slug"], "credit": (credit or ch.get("slug"))[:60], "enabled": True})
         save_list(items)
-        return f"Added {ch['slug']}. Watching starts within a few seconds."
+        return f"Added {login} ({platform.title()}). Watching starts within a few seconds."
     slug = parse_slug(form.get("slug"))
     target = next((s for s in items if str(s.get("slug", "")).lower() == slug), None)
     if not target:
@@ -205,7 +251,8 @@ def render(msg=""):
         def form(action, label, cls="btn", extra=""):
             return (f'<form method="post"><input type="hidden" name="action" value="{action}">'
                     f'<input type="hidden" name="slug" value="{e(slug)}">{extra}<button class="{cls}">{label}</button></form>')
-        rows.append(f"""<tr><td><a href="https://kick.com/{e(slug)}" target="_blank" rel="noopener">{e(slug)}</a>{title}{camhtml}</td>
+        badge = ('<span class="chip tw">Twitch</span>' if platform_of(s) == "twitch" else '<span class="chip kk">Kick</span>')
+        rows.append(f"""<tr><td>{badge} <a href="{e(channel_url(s))}" target="_blank" rel="noopener">{e(login_of(s))}</a>{title}{camhtml}</td>
 <td><form method="post" class="credit"><input type="hidden" name="action" value="credit"><input type="hidden" name="slug" value="{e(slug)}">
 @<input name="credit" value="{e(str(s.get('credit') or slug))}" size="12" aria-label="credit for {e(slug)}"><button class="btn sm">save</button></form></td>
 <td>{state}<div class="muted small">{e(level)}</div></td><td>{e(spike)}</td><td>{today.get(slug, 0)}</td>
@@ -227,6 +274,8 @@ main{{max-width:1100px;margin:0 auto;padding:16px}}.muted{{color:var(--muted)}}.
 .card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}}
 table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
 th{{font-size:12px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}}
+.chip.kk{{color:#2e9e5b;font-weight:600}}.chip.tw{{color:#9146ff;font-weight:600}}
+select{{font:inherit;font-size:14px;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg)}}
 .chip{{display:inline-block;background:var(--chip);border-radius:999px;padding:1px 9px;font-size:12px}}.chip.live{{color:var(--live);font-weight:600}}.chip.warn{{color:var(--warn)}}
 form{{display:inline}}.actions form{{margin:0 4px 4px 0}}
 .btn{{border:1px solid var(--line);background:transparent;color:var(--accent);border-radius:7px;padding:4px 10px;font:inherit;font-size:13px;cursor:pointer}}
@@ -240,7 +289,8 @@ img.cam{{width:160px;border-radius:6px;margin-top:6px;display:block;border:1px s
 <header><h1>Streamers</h1>{nav("streamers")}</header><main>
 {f'<div class="flash">{e(msg)}</div>' if msg else ''}
 <div class="card"><form method="post" class="add"><input type="hidden" name="action" value="add">
-<input name="slug" placeholder="kick.com/streamer or name" required aria-label="Kick channel">
+<select name="platform" aria-label="platform"><option value="kick">Kick</option><option value="twitch">Twitch</option></select>
+<input name="slug" placeholder="kick.com/… or twitch.tv/… or name" required aria-label="channel link or name">
 <input name="credit" placeholder="@credit (optional)" aria-label="credit handle">
 <button class="btn primary">Add streamer</button></form>
 <p class="muted small" style="margin:8px 0 0">Only add streamers who run a clipping program. The credit goes into every clip description.</p></div>
