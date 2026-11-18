@@ -17,6 +17,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layout  # noqa: E402
+import viral  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FACECAM_FILE = os.path.join(HERE, "facecam.json")
@@ -100,6 +101,7 @@ def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
         out = os.path.join(job_dir, f"stacked_{base}_clip_{n}.mp4")
         if os.path.exists(out) and not force:
             report[n] = previous.get(n) or {"stacked": True, "file": os.path.basename(out)}
+            _viral(job_dir, base, n, short, src, words, report[n], force)
             continue
         start, end = float(short["start"]), float(short["end"])
         preview = os.path.join(PREVIEW_DIR, f"{slug}.jpg") if slug else None
@@ -117,10 +119,31 @@ def _render_clips(job_id, job_dir, meta, base, src, words, slug, force):
         os.chmod(out, 0o644)
         report[n] = {"stacked": True, "file": os.path.basename(out), "box": cam["box"], "votes": cam["votes"],
                      "top_h": geo["top_h"], "cam_h": geo["cam_h"]}
+        _viral(job_dir, base, n, short, src, words, report[n], force)
     with open(os.path.join(job_dir, "stacked.json"), "w") as f:
         json.dump(report, f, indent=1)
     os.chmod(os.path.join(job_dir, "stacked.json"), 0o644)
     return report
+
+
+def _viral(job_dir, base, n, short, src, words, entry, force):
+    """Viral edit next to the stacked clip (needs the webcam box of that clip)."""
+    out = os.path.join(job_dir, f"viral_{base}_clip_{n}.mp4")
+    if os.path.exists(out) and not force:
+        entry.setdefault("viral", os.path.basename(out))
+        return
+    if not entry.get("box"):  # older record without the box: ask again for this clip
+        cam = layout.detect_facecam(src, None, float(short["start"]), float(short["end"]))
+        if not cam.get("has_facecam"):
+            return
+        entry.update({"box": cam["box"], "votes": cam["votes"]})
+    try:
+        r = viral.render_viral(src, float(short["start"]), float(short["end"]), entry["box"], words,
+                               short.get("viral_hook_text"), out)
+        os.chmod(out, 0o644)
+        entry.update({"viral": os.path.basename(out), "peak": r["peak"], "music": r["music"]})
+    except Exception as e:  # noqa: BLE001 - the stacked clip is still there
+        entry["viral_error"] = str(e)[-300:]
 
 
 if __name__ == "__main__":

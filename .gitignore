@@ -19,3 +19,6 @@ watcher/config.yaml
 watcher/facecam.json
 watcher/facecam/
 watcher/stacked.json
+watcher/sfx/
+watcher/music/*
+!watcher/music/README.md

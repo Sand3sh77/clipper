@@ -187,7 +187,7 @@ def caption_events(words, start, end):
     return events
 
 
-def write_ass(path, events, seam_y):
+def write_ass(path, events, seam_y, hook=None, hook_secs=2.2):
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {OUT_W}
@@ -198,6 +198,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Seam,{FONT},{FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,1,0,1,7,2,5,40,40,0,1
+Style: Hook,{FONT},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,16,0,8,90,90,170,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -207,6 +208,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         text = " ".join(("{\\c" + HIGHLIGHT + "}" + w + "{\\c&H00FFFFFF&}") if i == active else w
                         for i, w in enumerate(words))
         lines.append(f"Dialogue: 0,{_ass_time(t0)},{_ass_time(t1)},Seam,,0,0,0,,{{\\pos({OUT_W // 2},{seam_y})}}{text}")
+    if hook:
+        text = re.sub(r"[{}\\]", "", str(hook)).strip()
+        lines.append(f"Dialogue: 1,{_ass_time(0)},{_ass_time(hook_secs)},Hook,,0,0,0,,{{\\fad(120,250)}}{text}")
     with open(path, "w") as f:
         f.write(head + "\n".join(lines) + "\n")
 
