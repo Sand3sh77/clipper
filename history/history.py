@@ -22,9 +22,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I drops the script dir
+import queue_page  # noqa: E402
 import seo  # noqa: E402
 import streamers as sm  # noqa: E402
 import youtube as yt  # noqa: E402
+
+CUTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "watcher", "cuts")
+CUT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(mp4|jpg)$")
 
 HOST = os.environ.get("HISTORY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HISTORY_PORT", "8513"))
@@ -178,10 +182,10 @@ main{{max-width:1100px;margin:0 auto;padding:16px}}
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 16px;white-space:pre-wrap}}
 form{{display:inline}}.ok{{color:#2e9e5b;font-size:13px}}
 .btn.primary{{background:var(--accent);color:#fff;border-color:var(--accent)}}.btn:disabled{{opacity:.6}}
-{sm.NAV_CSS}
+{sm.NAV_CSS}{queue_page.STATUS_CSS}
 </style></head><body>
 <header><h1>Clip history</h1><span class="sub">{len(jobs)} jobs · {total_clips} clips · kept {RETENTION_S // 86400} days</span>
-{ytbar}{sm.nav("history")}</header><main>{flash}"""]
+{ytbar}{sm.nav("history")}</header>{queue_page.status_bar()}<main>{flash}"""]
     if not jobs:
         out.append('<p class="empty">No jobs yet.</p>')
     for j in reversed(jobs):
@@ -326,6 +330,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.back("YouTube connected. Uploads go up as private; make them public in YouTube Studio.")
         if u.path == "/history/streamers":
             return self.send_html(sm.render(q.get("msg", "")))
+        if u.path == "/history/queue":
+            return self.send_html(queue_page.render(q.get("msg", ""), sm.nav("queue"), sm.NAV_CSS))
+        if u.path.startswith("/history/cut/"):
+            name = u.path.rsplit("/", 1)[1]
+            p = os.path.join(CUTS_DIR, name)
+            if not CUT_RE.match(name) or not os.path.isfile(p):
+                self.send_error(404)
+                return
+            return self.send_file(p, "video/mp4" if name.endswith(".mp4") else "image/jpeg")
         m = re.match(r"^/history/facecam/([a-z0-9_-]+)\.jpg$", u.path)
         if m:
             p = sm.facecam_jpeg(m.group(1))
@@ -371,6 +384,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_file(self, path, ctype):
+        """Static file with byte-range support so the browser can seek in videos."""
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                left -= len(chunk)
+
     def send_json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
@@ -397,9 +444,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/history/streamers":
             msg = sm.handle_post(form)
             return self.redirect("/history/streamers?" + urlencode({"msg": msg}))
-        if path == "/history/upload/cancel":
-            yt.dequeue(f"{form.get('job', '')}/{form.get('n', '')}")
-            return self.back("Removed from the YouTube queue.", 200)
+        if path == "/history/queue":
+            msg = queue_page.handle_post(form)
+            anchor = f"#q-{form.get('id')}" if form.get("action") in ("up", "down", "edit") else ""
+            return self.redirect("/history/queue" + (("?" + urlencode({"msg": msg})) if msg else "") + anchor)
         if path != "/history/upload":
             self.send_error(404)
             return

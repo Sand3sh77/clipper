@@ -38,7 +38,8 @@ e = html.escape
 
 def nav(active):
     items = [("dashboard", "/", "Dashboard"), ("projects", "/#app?tab=history", "Projects"),
-             ("history", "/history", "Clip history"), ("streamers", "/history/streamers", "Streamers")]
+             ("history", "/history", "Clip history"), ("queue", "/history/queue", "Queue"),
+             ("streamers", "/history/streamers", "Streamers")]
     return '<nav class="nav">' + "".join(
         f'<a href="{href}" target="_top"{" class=on" if key == active else ""}>{label}</a>' for key, href, label in items) + "</nav>"
 
@@ -192,7 +193,8 @@ def handle_post(form):
         r = subprocess.run(TRIGGER + [slug], capture_output=True, text=True, timeout=300, cwd=WATCHER_DIR)
         if r.returncode != 0:
             return f"Clip now failed: {(r.stderr or r.stdout).strip().splitlines()[-1][:200] if (r.stderr or r.stdout).strip() else 'unknown error'}"
-        return f"Sent the last 3 minutes of {slug} to OpenShorts. It appears in Projects when done (~7 min)."
+        return (f"Put the last 3 minutes of {slug} at the top of the Queue. It is processed next "
+                f"(about 7-10 min once the current job finishes).")
     return "Unknown action."
 
 
@@ -218,6 +220,16 @@ def _facecams():
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+
+
+def _status_bar():
+    import queue_page
+    return queue_page.status_bar()
+
+
+def _status_css():
+    import queue_page
+    return queue_page.STATUS_CSS
 
 
 def render(msg=""):
@@ -270,7 +282,7 @@ def render(msg=""):
 @media (prefers-color-scheme:dark){{:root{{--bg:#141414;--card:#1e1e1e;--fg:#ececea;--muted:#9a9a94;--line:#2e2e2e;--accent:#7aa7ff;--chip:#262a33;--live:#ff6b6b;--warn:#e0a640}}}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
 header{{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:2}}
-header h1{{font-size:18px;margin:0}}{NAV_CSS}
+header h1{{font-size:18px;margin:0}}{NAV_CSS}{_status_css()}
 main{{max-width:1100px;margin:0 auto;padding:16px}}.muted{{color:var(--muted)}}.small{{font-size:12px}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}}
 table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}}
@@ -287,7 +299,7 @@ img.cam{{width:160px;border-radius:6px;margin-top:6px;display:block;border:1px s
 .flash{{background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:16px}}
 @media (max-width:760px){{table,thead,tbody,tr,td{{display:block}}thead{{display:none}}tr{{border-bottom:1px solid var(--line);padding:8px 0}}td{{border:0;padding:4px 0}}}}
 </style></head><body>
-<header><h1>Streamers</h1>{nav("streamers")}</header><main>
+<header><h1>Streamers</h1>{nav("streamers")}</header>{_status_bar()}<main>
 {f'<div class="flash">{e(msg)}</div>' if msg else ''}
 <div class="card"><form method="post" class="add"><input type="hidden" name="action" value="add">
 <select name="platform" aria-label="platform"><option value="kick">Kick</option><option value="twitch">Twitch</option></select>
