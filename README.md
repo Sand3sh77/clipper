@@ -56,4 +56,4 @@ Stack a finished job by hand: `.venv/bin/python -I stack.py render <job_id>`.
 
 Only add streamers who run a clipping program, and keep the credit line in every post.
 Never committed: `.env`, `bridge.env`, `youtube/`, recordings, `jobs.jsonl`,
-`streamers.yaml`, `config.yaml`, webcam previews.
+`streamers.yaml`, `config.yaml`, webcam previews
